@@ -1,0 +1,2109 @@
+namespace proto2;
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures and helpers
+// ---------------------------------------------------------------------------------------------
+
+priv const TEST_PSK: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const TEST_PSK_OTHER: str = "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const TEST_SEED_S: str = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+priv const TEST_SEED_B: str = "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf"
+
+priv fn test_identity() -> Identity {
+    Identity { id: "web-01", host: "web-01.internal", os: "linux", arch: "x86_64", pid: 4242u64 }
+}
+
+priv fn srv_with(psk: str, seed: str) -> ConnState fails { ProtoError } {
+    ConnState.server(psk, seed)?
+}
+
+priv fn bot_with(psk: str, seed: str) -> ConnState fails { ProtoError } {
+    ConnState.bot(psk, seed, test_identity())?
+}
+
+priv fn only_action(acts: Vec<Action>) -> Action {
+    assert acts.len() == 1u64
+    acts.get(0u64) ?? Action.Close
+}
+
+priv fn act_at(acts: Vec<Action>, i: u64) -> Action {
+    assert i < acts.len()
+    acts.get(i) ?? Action.Close
+}
+
+priv fn expect_send(acts: Vec<Action>) -> Message {
+    match only_action(acts) {
+        .Send(m) => m,
+        _ => {
+            assert false
+            Message.Bye { v: 0u64, reason: "" }
+        }
+    }
+}
+
+priv fn expect_challenge(acts: Vec<Action>) -> str {
+    match expect_send(acts) {
+        .Challenge { nonce_s, .. } => nonce_s,
+        _ => "",
+    }
+}
+
+priv fn expect_fail(acts: Vec<Action>, code: ErrorCode) {
+    assert acts.len() == 2u64
+    match act_at(acts, 0u64) {
+        .Send(Message.Error { code: c, .. }) => assert c == code.to_u64(),
+        _ => assert false,
+    }
+    assert act_at(acts, 1u64) == Action.Close
+}
+
+/// Full in-memory handshake over `step`; returns (Ready server, Ready bot).
+priv fn handshake(move srv: ConnState, move bot: ConnState) -> (ConnState, ConnState) {
+    let (b, acts) = start(move bot)
+    let hello = expect_send(acts)
+    let (s, acts) = step(move srv, move hello)
+    let chal = expect_send(acts)
+    let (b, acts) = step(move b, move chal)
+    let auth = expect_send(acts)
+    let (s, acts) = step(move s, move auth)
+    let ok = expect_send(acts)
+    let (b, acts) = step(move b, move ok)
+    assert acts.is_empty()
+    (s, b)
+}
+
+priv fn established() -> (ConnState, ConnState) fails { ProtoError } {
+    let (s, b) = handshake(srv_with(TEST_PSK, TEST_SEED_S)?, bot_with(TEST_PSK, TEST_SEED_B)?)
+    (s, b)
+}
+
+/// Runs a handshake up to the point where the bot is waiting for AUTH_OK.
+/// Returns (Ready server, bot in AwaitAuth holding nonce_s, the AUTH_OK frame, derived material).
+priv fn to_auth_ok() -> (ConnState, ConnState, Message, HandshakeMaterial) fails { ProtoError } {
+    let (b0, acts) = start(bot_with(TEST_PSK, TEST_SEED_B)?)
+    let hello = expect_send(acts)
+    let nonce_b = match hello.clone() {
+        .Hello { nonce_b, .. } => nonce_b,
+        _ => "",
+    }
+    let (s0, acts) = step(srv_with(TEST_PSK, TEST_SEED_S)?, hello)
+    let chal = expect_send(acts)
+    let nonce_s = match chal.clone() {
+        .Challenge { nonce_s, .. } => nonce_s,
+        _ => "",
+    }
+    let (b1, acts) = step(move b0, chal)
+    let auth = expect_send(acts)
+    let (s1, acts) = step(move s0, auth)
+    let ok = expect_send(acts)
+    let mat = handshake_material(psk_bytes().view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, nonce_b, nonce_s)
+    (s1, b1, ok, mat)
+}
+
+priv fn wire_line(msg: Message) -> str {
+    let line = encode_frame(msg)
+    line.trim()
+}
+
+priv fn repeat_text(s: str, n: u64) -> str {
+    let out = ""
+    let block = ""
+    for _ in 0..64u64 { block.push(s) }
+    let full = n / 64u64
+    for _ in 0..full { out.push(block) }
+    for _ in 0..(n % 64u64) { out.push(s) }
+    out
+}
+
+priv fn pattern_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        v.push(((i * 31u64 + 7u64) % 256u64).to_u8())
+    }
+    v
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn psk_bytes() -> Vec<u8> {
+    hex_bytes(TEST_PSK) ?? Vec.new<u8>()
+}
+
+priv fn psk_other_bytes() -> Vec<u8> {
+    hex_bytes(TEST_PSK_OTHER) ?? Vec.new<u8>()
+}
+
+priv fn seed_s_bytes() -> Vec<u8> {
+    hex_bytes(TEST_SEED_S) ?? Vec.new<u8>()
+}
+
+priv fn seed_b_bytes() -> Vec<u8> {
+    hex_bytes(TEST_SEED_B) ?? Vec.new<u8>()
+}
+
+priv fn ack_is_final(o: XferOutcome) -> bool {
+    match o.ack {
+        .Some(Message.XferAck { final, .. }) => final,
+        _ => false,
+    }
+}
+
+priv fn frame_err(line: str) -> FrameError {
+    let r: Result<Message, FrameError> = try { decode_frame(line)? }
+    match r {
+        .Ok(_) => FrameError.Empty,
+        .Err(e) => e,
+    }
+}
+
+priv fn srv_try(psk: str, seed: str) -> Option<ProtoError> {
+    let r: Result<ConnState, ProtoError> = try { ConnState.server(psk, seed)? }
+    match r {
+        .Ok(_) => Option.None,
+        .Err(e) => Option.Some(e),
+    }
+}
+
+priv fn bot_try(psk: str, seed: str, me: Identity) -> Option<ProtoError> {
+    let r: Result<ConnState, ProtoError> = try { ConnState.bot(psk, seed, me)? }
+    match r {
+        .Ok(_) => Option.None,
+        .Err(e) => Option.Some(e),
+    }
+}
+
+priv fn ack_fields(o: XferOutcome) -> (bool, u64, u64) {
+    match o.ack {
+        .Some(Message.XferAck { ok, code, next_offset, .. }) => (ok, code, next_offset),
+        _ => (false, 9999u64, 0u64),
+    }
+}
+
+priv fn must_ack(o: XferOutcome) -> Message {
+    match o.ack {
+        .Some(m) => m.clone(),
+        .None => {
+            assert false
+            Message.Bye { v: 0u64, reason: "" }
+        }
+    }
+}
+
+priv fn take_done(move o: XferOutcome) -> Option<CompletedXfer> {
+    o.done
+}
+
+priv fn dummy_out() -> OutXfer {
+    OutXfer {
+        kind: .Put,
+        xfer_id: "dummy",
+        task_id: 1u64,
+        path: "/dummy",
+        data: Vec.new<u8>(),
+        digest_alg: "sha256",
+        offset: 0u64,
+        phase: .Failed,
+        in_flight_off: 0u64,
+        in_flight_len: 0u64,
+        fail_code: 0u64,
+        acks: 0u64,
+    }
+}
+
+priv fn must_out(o: Option<OutXfer>) -> OutXfer {
+    match o {
+        .Some(v) => v.clone(),
+        .None => {
+            assert false
+            dummy_out()
+        }
+    }
+}
+
+priv fn concat(a: str, b: str) -> str {
+    let out = a.clone()
+    out.push(b)
+    out
+}
+
+priv fn ack_msg(xfer_id: str, ok: bool, final: bool, next_offset: u64, code: ErrorCode) -> Message {
+    Message.XferAck { v: VERSION, xfer_id: xfer_id.clone(), ok, final, next_offset, code: code.to_u64(), detail: "" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Messages and framing
+// ---------------------------------------------------------------------------------------------
+
+test "message enum encodes and decodes every kind as tagged NDJSON with v first" {
+    let hello = Message.Hello { v: 2u64, id: "web-01", host: "box", os: "linux", arch: "x86_64", pid: 4242u64, nonce_b: "00112233445566778899aabbccddeeff" }
+    assert encode_frame(hello.clone()) == "{\"kind\":\"hello\",\"v\":2,\"id\":\"web-01\",\"host\":\"box\",\"os\":\"linux\",\"arch\":\"x86_64\",\"pid\":4242,\"nonce_b\":\"00112233445566778899aabbccddeeff\"}\n"
+    assert decode_frame(wire_line(hello.clone()))? == hello
+    assert Message.kind(hello.clone()) == "hello"
+    assert Message.version(hello) == VERSION
+
+    let challenge = Message.Challenge { v: 2u64, nonce_s: "ffeeddccbbaa99887766554433221100" }
+    assert encode_frame(challenge.clone()) == "{\"kind\":\"challenge\",\"v\":2,\"nonce_s\":\"ffeeddccbbaa99887766554433221100\"}\n"
+    assert decode_frame(wire_line(challenge.clone()))? == challenge
+
+    let auth = Message.Auth { v: 2u64, mac: "aa" }
+    assert encode_frame(auth.clone()) == "{\"kind\":\"auth\",\"v\":2,\"mac\":\"aa\"}\n"
+    assert decode_frame(wire_line(auth.clone()))? == auth
+
+    let auth_ok = Message.AuthOk { v: 2u64, session_id: "00112233445566778899aabbccddeeff", server_mac: "bb" }
+    assert encode_frame(auth_ok.clone()) == "{\"kind\":\"auth_ok\",\"v\":2,\"session_id\":\"00112233445566778899aabbccddeeff\",\"server_mac\":\"bb\"}\n"
+    assert decode_frame(wire_line(auth_ok.clone()))? == auth_ok
+
+    let auth_fail = Message.AuthFail { v: 2u64, attempts_left: 2u64, reason: "authentication failed" }
+    assert encode_frame(auth_fail.clone()) == "{\"kind\":\"auth_fail\",\"v\":2,\"attempts_left\":2,\"reason\":\"authentication failed\"}\n"
+    assert decode_frame(wire_line(auth_fail.clone()))? == auth_fail
+
+    // Optional `data` is omitted when empty and defaults to "" when absent.
+    let task = Message.Task { v: 2u64, task_id: 7u64, op: "exec", arg: "id", data: "" }
+    assert encode_frame(task.clone()) == "{\"kind\":\"task\",\"v\":2,\"task_id\":7,\"op\":\"exec\",\"arg\":\"id\"}\n"
+    assert decode_frame(wire_line(task.clone()))? == task
+    let task_data = Message.Task { v: 2u64, task_id: 8u64, op: "put", arg: "/tmp/x", data: "6869" }
+    assert encode_frame(task_data.clone()) == "{\"kind\":\"task\",\"v\":2,\"task_id\":8,\"op\":\"put\",\"arg\":\"/tmp/x\",\"data\":\"6869\"}\n"
+    assert decode_frame(wire_line(task_data.clone()))? == task_data
+
+    let res = Message.Result { v: 2u64, task_id: 7u64, ok: true, output: "Linux box\n", data: "6869" }
+    assert encode_frame(res.clone()) == "{\"kind\":\"result\",\"v\":2,\"task_id\":7,\"ok\":true,\"output\":\"Linux box\\n\",\"data\":\"6869\"}\n"
+    assert decode_frame(wire_line(res.clone()))? == res
+    let res_empty = Message.Result { v: 2u64, task_id: 7u64, ok: false, output: "", data: "" }
+    assert encode_frame(res_empty.clone()) == "{\"kind\":\"result\",\"v\":2,\"task_id\":7,\"ok\":false,\"output\":\"\"}\n"
+    assert decode_frame(wire_line(res_empty.clone()))? == res_empty
+
+    let put_begin = Message.PutBegin { v: 2u64, xfer_id: "put00001", task_id: 9u64, path: "/tmp/a.bin", total_size: 70000u64, digest_alg: "sha256" }
+    let put_chunk = Message.PutChunk { v: 2u64, xfer_id: "put00001", offset: 0u64, data: "00ff" }
+    let put_end = Message.PutEnd { v: 2u64, xfer_id: "put00001", digest: "cc" }
+    let get_begin = Message.GetBegin { v: 2u64, xfer_id: "get00001", task_id: 10u64, path: "/etc/passwd", total_size: 4u64, digest_alg: "blake3" }
+    let get_chunk = Message.GetChunk { v: 2u64, xfer_id: "get00001", offset: 0u64, data: "6162" }
+    let get_end = Message.GetEnd { v: 2u64, xfer_id: "get00001", digest: "dd" }
+    let ack = Message.XferAck { v: 2u64, xfer_id: "put00001", ok: true, final: false, next_offset: 2u64, code: 0u64, detail: "ok" }
+    let ping = Message.Ping { v: 2u64, seq: 3u64, ts_ms: 1700000000000u64 }
+    let pong = Message.Pong { v: 2u64, seq: 3u64, ts_ms: 1700000000000u64 }
+    let err = Message.Error { v: 2u64, code: 1000u64, detail: "bad frame" }
+    let bye = Message.Bye { v: 2u64, reason: "done" }
+
+    assert encode_frame(put_begin.clone()) == "{\"kind\":\"put_begin\",\"v\":2,\"xfer_id\":\"put00001\",\"task_id\":9,\"path\":\"/tmp/a.bin\",\"total_size\":70000,\"digest_alg\":\"sha256\"}\n"
+    assert encode_frame(put_chunk.clone()) == "{\"kind\":\"put_chunk\",\"v\":2,\"xfer_id\":\"put00001\",\"offset\":0,\"data\":\"00ff\"}\n"
+    assert encode_frame(get_chunk.clone()) == "{\"kind\":\"get_chunk\",\"v\":2,\"xfer_id\":\"get00001\",\"offset\":0,\"data\":\"6162\"}\n"
+    assert encode_frame(ack.clone()) == "{\"kind\":\"xfer_ack\",\"v\":2,\"xfer_id\":\"put00001\",\"ok\":true,\"final\":false,\"next_offset\":2,\"code\":0,\"detail\":\"ok\"}\n"
+    assert encode_frame(ping.clone()) == "{\"kind\":\"ping\",\"v\":2,\"seq\":3,\"ts_ms\":1700000000000}\n"
+    assert encode_frame(bye.clone()) == "{\"kind\":\"bye\",\"v\":2,\"reason\":\"done\"}\n"
+
+    let all: Vec<Message> = [hello, challenge, auth, auth_ok, auth_fail, task.clone(), task_data, res, res_empty, put_begin, put_chunk.clone(), put_end, get_begin, get_chunk, get_end, ack.clone(), ping.clone(), pong, err, bye]
+    for m in all {
+        let line = encode_frame(m.clone())
+        assert line.ends_with("\n")
+        assert line.len() <= MAX_FRAME + 1u64
+        let back = decode_frame(line.trim())?
+        assert back == m
+        assert Message.version(back) == VERSION
+        assert Message.kind(back).len() > 0u64
+    }
+    assert is_xfer_message(put_chunk)
+    assert is_xfer_message(ack)
+    assert !is_xfer_message(ping)
+    assert !is_xfer_message(task)
+}
+
+test "decode_frame enforces limits, version, strict schema, and unknown keys" {
+    assert frame_err("") == FrameError.Empty
+    match frame_err("{") {
+        .BadJson { .. } => (),
+        _ => assert false,
+    }
+    match frame_err("[]") {
+        .BadJson { .. } => (),
+        _ => assert false,
+    }
+    match frame_err("{\"kind\":\"nope\",\"v\":2}") {
+        .BadJson { .. } => (),
+        _ => assert false,
+    }
+    // Missing version is a schema error, not a version mismatch.
+    match frame_err("{\"kind\":\"bye\",\"reason\":\"x\"}") {
+        .BadJson { .. } => (),
+        _ => assert false,
+    }
+    // Present but wrong version is reported as BadVersion even if the rest of the frame is v2-only.
+    assert frame_err("{\"kind\":\"ping\",\"v\":3,\"seq\":1,\"ts_ms\":2}") == FrameError.BadVersion { found: 3u64 }
+    assert frame_err("{\"kind\":\"hello\",\"v\":1,\"id\":\"a\"}") == FrameError.BadVersion { found: 1u64 }
+    assert frame_err("{\"kind\":\"ping\",\"v\":0,\"seq\":1,\"ts_ms\":2}") == FrameError.BadVersion { found: 0u64 }
+    // Unknown keys and duplicate keys are rejected.
+    match frame_err("{\"kind\":\"ping\",\"v\":2,\"seq\":1,\"ts_ms\":2,\"extra\":true}") {
+        .BadJson { .. } => (),
+        _ => assert false,
+    }
+    match frame_err("{\"kind\":\"ping\",\"v\":2,\"seq\":1,\"ts_ms\":2,\"seq\":3}") {
+        .BadJson { .. } => (),
+        _ => assert false,
+    }
+    // Wrong types are rejected, including a string where a number belongs.
+    match frame_err("{\"kind\":\"ping\",\"v\":2,\"seq\":\"1\",\"ts_ms\":2}") {
+        .BadJson { .. } => (),
+        _ => assert false,
+    }
+    match frame_err("{\"kind\":\"task\",\"v\":2,\"task_id\":1,\"op\":\"exec\",\"arg\":\"id\",\"data\":null}") {
+        .BadJson { .. } => (),
+        _ => assert false,
+    }
+    // Missing required field.
+    match frame_err("{\"kind\":\"challenge\",\"v\":2}") {
+        .BadJson { .. } => (),
+        _ => assert false,
+    }
+    // Over the limit without parsing.
+    let big = repeat_text("a", MAX_FRAME + 1u64)
+    assert frame_err(big) == FrameError.TooLarge { size: MAX_FRAME + 1u64 }
+    // A trailing CR is tolerated by decode_frame ("\r\n" style lines split by other tools).
+    let ping = Message.Ping { v: VERSION, seq: 4u64, ts_ms: 5u64 }
+    assert decode_frame(concat(wire_line(ping.clone()), "\r"))? == ping
+    assert frame_err("\r") == FrameError.Empty
+    match frame_err("{\"kind\":\"ping\",\"v\":2,\"seq\":1}") {
+        .BadJson { detail, .. } => assert detail.contains("ts_ms"),
+        _ => assert false,
+    }
+}
+
+test "framer splits partial and batched frames, strips CRLF, reports empty and bad utf8" {
+    let hello = Message.Hello { v: 2u64, id: "web-01", host: "box", os: "linux", arch: "x86_64", pid: 4242u64, nonce_b: "00112233445566778899aabbccddeeff" }
+    let ping = Message.Ping { v: 2u64, seq: 1u64, ts_ms: 2u64 }
+    let bye = Message.Bye { v: 2u64, reason: "done" }
+    let stream = concat(concat(encode_frame(hello.clone()), encode_frame(ping.clone())), encode_frame(bye.clone()))
+    assert stream.contains("\\n") == false
+
+    // In chunks of 7 bytes across all three frames.
+    let f = Framer.new()
+    let raw = bytes_of(stream)
+    let got: Vec<Message> = Vec.new<Message>()
+    let i = 0u64
+    while i < raw.len() {
+        let end = if i + 7u64 < raw.len() { i + 7u64 } else { raw.len() }
+        f.push(raw[i..end])
+        let draining = true
+        while draining {
+            match f.next() {
+                .NeedMore => draining = false,
+                .Line { text } => got.push(decode_frame(text)?),
+                _ => assert false,
+            }
+        }
+        i = end
+    }
+    assert got.len() == 3u64
+    assert act_msg(got, 0u64) == hello
+    assert act_msg(got, 1u64) == ping
+    assert act_msg(got, 2u64) == bye
+
+    // All three frames in one push; three lines in order.
+    let f2 = Framer.new()
+    f2.push(raw)
+    assert f2.buffered() == raw.len()
+    let l1 = match f2.next() {
+        .Line { text } => text,
+        _ => "",
+    }
+    let l2 = match f2.next() {
+        .Line { text } => text,
+        _ => "",
+    }
+    let l3 = match f2.next() {
+        .Line { text } => text,
+        _ => "",
+    }
+    assert decode_frame(l1)? == hello
+    assert decode_frame(l2)? == ping
+    assert decode_frame(l3)? == bye
+    match f2.next() {
+        .NeedMore => (),
+        _ => assert false,
+    }
+    assert f2.buffered() == 0u64
+
+    // CRLF tolerance: one trailing CR is stripped.
+    let f3 = Framer.new()
+    let crlf = bytes_of(encode_frame(ping.clone()).replace("\n", "\r\n"))
+    f3.push(crlf)
+    match f3.next() {
+        .Line { text } => assert decode_frame(text)? == ping,
+        _ => assert false,
+    }
+    // Empty lines (LF or CRLF) are reported as Empty and consumed.
+    let f4 = Framer.new()
+    f4.push(bytes_of("\n\r\n"))
+    match f4.next() {
+        .Empty => (),
+        _ => assert false,
+    }
+    match f4.next() {
+        .Empty => (),
+        _ => assert false,
+    }
+    match f4.next() {
+        .NeedMore => (),
+        _ => assert false,
+    }
+    // Invalid UTF-8 line is reported as BadUtf8.
+    let f5 = Framer.new()
+    let bad: Vec<u8> = [0xffu8, 0xfeu8, 0x0au8]
+    f5.push(bad.view_of())
+    match f5.next() {
+        .BadUtf8 => (),
+        _ => assert false,
+    }
+}
+
+priv fn act_msg(v: Vec<Message>, i: u64) -> Message {
+    assert i < v.len()
+    v.get(i) ?? Message.Bye { v: 0u64, reason: "" }
+}
+
+test "framer enforces MAX_FRAME exactly, including oversize without and with LF" {
+    let base = encode_frame(Message.Error { v: 2u64, code: 1000u64, detail: "" }).len() - 1u64
+    let pad = MAX_FRAME - base
+    let exact = encode_frame(Message.Error { v: 2u64, code: 1000u64, detail: repeat_text("a", pad) })
+    assert exact.len() == MAX_FRAME + 1u64
+    let body = exact[0..MAX_FRAME].clone()
+
+    // Exactly MAX_FRAME bytes is accepted once the LF arrives.
+    let f = Framer.new()
+    let body_bytes = bytes_of(body.clone())
+    f.push(body_bytes[0..MAX_FRAME - 1u64])
+    match f.next() {
+        .NeedMore => (),
+        _ => assert false,
+    }
+    f.push(body_bytes[MAX_FRAME - 1u64..MAX_FRAME])
+    match f.next() {
+        .NeedMore => (),
+        _ => assert false,
+    }
+    f.push(bytes_of("\n"))
+    match f.next() {
+        .Line { text } => {
+            assert text.len() == MAX_FRAME
+            match decode_frame(text)? {
+                .Error { code, .. } => assert code == 1000u64,
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+
+    // One byte over with LF present, followed by a valid frame in the same buffer.
+    let over = encode_frame(Message.Error { v: 2u64, code: 1000u64, detail: repeat_text("a", pad + 1u64) })
+    assert over.len() == MAX_FRAME + 2u64
+    let ping = Message.Ping { v: 2u64, seq: 5u64, ts_ms: 6u64 }
+    let f2 = Framer.new()
+    f2.push(bytes_of(concat(over.clone(), encode_frame(ping.clone()))))
+    match f2.next() {
+        .TooLarge { size } => assert size == MAX_FRAME + 1u64,
+        _ => assert false,
+    }
+    // The framer consumed the oversized line; the following frame is still available.
+    match f2.next() {
+        .Line { text } => assert decode_frame(text)? == ping,
+        _ => assert false,
+    }
+
+    // Oversize detected before any LF: TooLarge is reported, bytes are discarded through LF.
+    let f3 = Framer.new()
+    let flood = bytes_of(repeat_text("b", MAX_FRAME + 100u64))
+    f3.push(flood)
+    match f3.next() {
+        .TooLarge { size } => assert size > MAX_FRAME,
+        _ => assert false,
+    }
+    // Further bytes of the same line are dropped silently.
+    f3.push(bytes_of("still the same line"))
+    match f3.next() {
+        .NeedMore => (),
+        _ => assert false,
+    }
+    // LF ends the oversized line; the rest of that push starts the next frame.
+    f3.push(bytes_of(concat("\n", encode_frame(ping.clone()))))
+    match f3.next() {
+        .Line { text } => assert decode_frame(text)? == ping,
+        _ => assert false,
+    }
+    assert f3.buffered() == 0u64
+
+    // try_encode_frame refuses a frame that would exceed MAX_FRAME.
+    let huge = Message.Error { v: 2u64, code: 1000u64, detail: repeat_text("a", pad + 1u64) }
+    assert try_encode_frame(huge) == Option.None
+    match try_encode_frame(ping) {
+        .Some(line) => assert line.ends_with("\n"),
+        .None => assert false,
+    }
+}
+
+test "ops cover the v2 task list and task frames round-trip for every op" {
+    let ops = ["exec", "put", "get", "sleep", "persist", "unpersist", "socks", "forward", "attack", "scan", "recon", "exit", "ping"]
+    assert ops.len() == 13u64
+    for op in ops {
+        assert is_valid_op(op)
+        let m = Message.Task { v: VERSION, task_id: 11u64, op: op.clone(), arg: "a", data: "" }
+        let back = decode_frame(wire_line(m.clone()))?
+        assert back == m
+    }
+    assert !is_valid_op("shell")
+    assert !is_valid_op("")
+    assert !is_valid_op("EXEC")
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Handshake
+// ---------------------------------------------------------------------------------------------
+
+test "handshake succeeds over exact wire frames with deterministic nonces" {
+    let psk = psk_bytes()
+    let seed_b = seed_b_bytes()
+    let seed_s = seed_s_bytes()
+    let nb_input = bytes_of("bloodnet-v2 nonce|b|1")
+    let ns_input = bytes_of("bloodnet-v2 nonce|s|1")
+    let nb_tag: [u8; 32] = std.crypto.hmac_sha256(seed_b.view_of(), nb_input.view_of())
+    let want_nb = std.enc.hex_str(nb_tag[0..16])
+    let ns_tag: [u8; 32] = std.crypto.hmac_sha256(seed_s.view_of(), ns_input.view_of())
+    let want_ns = std.enc.hex_str(ns_tag[0..16])
+    assert want_nb != want_ns
+
+    let srv = srv_with(TEST_PSK, TEST_SEED_S)?
+    let bot = bot_with(TEST_PSK, TEST_SEED_B)?
+    assert srv.phase() == Phase.AwaitHello
+    assert bot.phase() == Phase.AwaitHello
+    assert srv.role() == Role.Server
+    assert bot.role() == Role.Bot
+    // `start` on a server is a no-op.
+    let (srv, no_acts) = start(move srv)
+    assert no_acts.is_empty()
+    assert srv.phase() == Phase.AwaitHello
+
+    // Bot: start -> HELLO.
+    let (bot, acts) = start(move bot)
+    assert bot.phase() == Phase.AwaitAuth
+    assert acts.len() == 1u64
+    let hello_line = match act_at(acts, 0u64) {
+        .Send(m) => encode_frame(m),
+        _ => "",
+    }
+    assert hello_line == "{\"kind\":\"hello\",\"v\":2,\"id\":\"web-01\",\"host\":\"web-01.internal\",\"os\":\"linux\",\"arch\":\"x86_64\",\"pid\":4242,\"nonce_b\":\"${want_nb}\"}\n"
+    // start on an already-started bot is a no-op.
+    let (bot, acts) = start(move bot)
+    assert acts.is_empty()
+
+    // Server: ingest_line(HELLO) -> CHALLENGE.
+    let (srv, acts) = ingest_line(move srv, hello_line.trim())
+    assert srv.phase() == Phase.AwaitAuth
+    assert srv.failures() == 0u64
+    let peer = srv.peer() ?? Identity { id: "", host: "", os: "", arch: "", pid: 0u64 }
+    assert peer == test_identity()
+    assert acts.len() == 1u64
+    let chal_line = match act_at(acts, 0u64) {
+        .Send(m) => encode_frame(m),
+        _ => "",
+    }
+    assert chal_line == "{\"kind\":\"challenge\",\"v\":2,\"nonce_s\":\"${want_ns}\"}\n"
+
+    // Expected material, computed independently from the spec transcript.
+    let mat = handshake_material(psk.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, want_nb, want_ns)
+    assert mat.auth_mac.len() == 64u64
+    assert mat.server_mac.len() == 64u64
+    assert mat.session_id.len() == 32u64
+    assert mat.k_c2s.len() == 64u64 && mat.k_s2c.len() == 64u64
+    assert mat.k_c2s != mat.k_s2c
+
+    // Bot: ingest_line(CHALLENGE) -> AUTH.
+    let (bot, acts) = ingest_line(move bot, chal_line.trim())
+    assert bot.phase() == Phase.AwaitAuth
+    let auth_line = match act_at(acts, 0u64) {
+        .Send(m) => encode_frame(m),
+        _ => "",
+    }
+    assert auth_line == "{\"kind\":\"auth\",\"v\":2,\"mac\":\"${mat.auth_mac}\"}\n"
+
+    // Server: ingest_line(AUTH) -> AUTH_OK, Ready.
+    let (srv, acts) = ingest_line(move srv, auth_line.trim())
+    assert srv.phase() == Phase.Ready
+    assert srv.is_ready()
+    assert srv.failures() == 0u64
+    let ok_line = match act_at(acts, 0u64) {
+        .Send(m) => encode_frame(m),
+        _ => "",
+    }
+    assert ok_line == "{\"kind\":\"auth_ok\",\"v\":2,\"session_id\":\"${mat.session_id}\",\"server_mac\":\"${mat.server_mac}\"}\n"
+    let ss = srv.session() ?? Session { id: "", k_c2s: "", k_s2c: "" }
+    assert ss.id == mat.session_id
+    assert ss.k_c2s == mat.k_c2s
+    assert ss.k_s2c == mat.k_s2c
+    assert srv.session_id() == Option.Some(mat.session_id.clone())
+
+    // Bot: ingest_line(AUTH_OK) -> Ready, no reply.
+    let (bot, acts) = ingest_line(move bot, ok_line.trim())
+    assert bot.phase() == Phase.Ready
+    assert acts.is_empty()
+    let bs = bot.session() ?? Session { id: "", k_c2s: "", k_s2c: "" }
+    assert bs.id == mat.session_id
+    assert bs.k_c2s == mat.k_c2s
+    assert bs.k_s2c == mat.k_s2c
+    assert (bs.c2s_bytes() ?? Vec.new<u8>()).len() == 32u64
+    assert (bs.s2c_bytes() ?? Vec.new<u8>()).len() == 32u64
+
+    // Both sides are Ready; a task flows bot-ward.
+    let (bot, acts) = step(move bot, Message.Task { v: VERSION, task_id: 1u64, op: "ping", arg: "", data: "" })
+    assert bot.phase() == Phase.Ready
+    match only_action(acts) {
+        .DeliverTask(t) => {
+            assert t.task_id == 1u64
+            assert t.op == "ping"
+            assert t.data == ""
+        }
+        _ => assert false,
+    }
+    assert !ss.c2s_bytes().is_none() || ss.id.len() == 32u64
+}
+
+test "handshake material binds every field and matches the spec labels" {
+    let psk = psk_bytes()
+    let m = handshake_material(psk.view_of(), "web-01", "host", "linux", "x86_64", 4242u64, "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100")
+    let auth_in = bytes_of(concat("bloodnet-v2 auth|", m.transcript))
+    let indep_tag: [u8; 32] = std.crypto.hmac_sha256(psk.view_of(), auth_in.view_of())
+    assert m.auth_mac == std.enc.hex_32(indep_tag)
+    let srv_in = bytes_of(concat("bloodnet-v2 server-ok|", m.transcript))
+    let srv_tag: [u8; 32] = std.crypto.hmac_sha256(psk.view_of(), srv_in.view_of())
+    assert m.server_mac == std.enc.hex_32(srv_tag)
+    let sid_in = bytes_of(concat("bloodnet-v2 sid|", m.transcript))
+    let sid_tag: [u8; 32] = std.crypto.hmac_sha256(psk.view_of(), sid_in.view_of())
+    assert m.session_id == std.enc.hex_str(sid_tag[0..16])
+    let c2s_in = bytes_of(concat("bloodnet-v2 k-c2s|", m.transcript))
+    let c2s_tag: [u8; 32] = std.crypto.hmac_sha256(psk.view_of(), c2s_in.view_of())
+    let s2c_in = bytes_of(concat("bloodnet-v2 k-s2c|", m.transcript))
+    let s2c_tag: [u8; 32] = std.crypto.hmac_sha256(psk.view_of(), s2c_in.view_of())
+    assert m.k_c2s == std.enc.hex_32(c2s_tag)
+    assert m.k_s2c == std.enc.hex_32(s2c_tag)
+    assert is_hex_len(m.auth_mac, MAC_HEX_LEN)
+    assert is_hex_len(m.server_mac, MAC_HEX_LEN)
+    assert is_hex_len(m.session_id, 32u64)
+    assert is_hex_len(m.k_c2s, MAC_HEX_LEN)
+
+    // Transcript is length-prefixed: ("ab","c") and ("a","bc") differ, as do values with "|".
+    assert transcript("ab", "c", "linux", "x86_64", 1u64, "00", "11") != transcript("a", "bc", "linux", "x86_64", 1u64, "00", "11")
+    assert transcript("a|b", "c", "linux", "x86_64", 1u64, "00", "11") != transcript("a", "b|c", "linux", "x86_64", 1u64, "00", "11")
+    assert transcript("a", "host", "linux", "x86_64", 1u64, "00", "11").starts_with("21:bloodnet-v2 handshake;")
+
+    // Changing any single input changes every derived value.
+    let base_k_c2s = m.k_c2s.clone()
+    let base_server = m.server_mac.clone()
+    let base_sid = m.session_id.clone()
+    let base_auth = m.auth_mac.clone()
+    let v1 = handshake_material(psk.view_of(), "web-02", "host", "linux", "x86_64", 4242u64, "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100")
+    let v2 = handshake_material(psk.view_of(), "web-01", "host2", "linux", "x86_64", 4242u64, "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100")
+    let v3 = handshake_material(psk.view_of(), "web-01", "host", "darwin", "x86_64", 4242u64, "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100")
+    let v4 = handshake_material(psk.view_of(), "web-01", "host", "linux", "aarch64", 4242u64, "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100")
+    let v5 = handshake_material(psk.view_of(), "web-01", "host", "linux", "x86_64", 4243u64, "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100")
+    let v6 = handshake_material(psk.view_of(), "web-01", "host", "linux", "x86_64", 4242u64, "10112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100")
+    let v7 = handshake_material(psk.view_of(), "web-01", "host", "linux", "x86_64", 4242u64, "00112233445566778899aabbccddeeff", "efeeddccbbaa99887766554433221100")
+    let v8 = handshake_material(psk_other_bytes().view_of(), "web-01", "host", "linux", "x86_64", 4242u64, "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100")
+    let variants: Vec<HandshakeMaterial> = [v1, v2, v3, v4, v5, v6, v7, v8]
+    for v in variants {
+        assert v.auth_mac != base_auth
+        assert v.server_mac != base_server
+        assert v.session_id != base_sid
+        assert v.k_c2s != base_k_c2s
+        assert v.k_c2s != v.k_s2c
+    }
+}
+
+test "wrong PSK: three AUTH failures then the server closes" {
+    let psk_wrong = psk_other_bytes()
+    let hello = Message.Hello { v: VERSION, id: "web-01", host: "web-01.internal", os: "linux", arch: "x86_64", pid: 4242u64, nonce_b: "00112233445566778899aabbccddeeff" }
+    let srv = srv_with(TEST_PSK, TEST_SEED_S)?
+    let s = srv
+    let first_nonce = ""
+    for round in 0..3u64 {
+        let (s1, acts) = step(move s, hello.clone())
+        let nonce_s = expect_challenge(acts)
+        assert is_hex_len(nonce_s, NONCE_HEX_LEN)
+        if round == 0u64 {
+            let ns_tag: [u8; 32] = std.crypto.hmac_sha256(seed_s_bytes().view_of(), bytes_of("bloodnet-v2 nonce|s|1").view_of())
+            assert nonce_s == std.enc.hex_str(ns_tag[0..16])
+            first_nonce = nonce_s.clone()
+        } else {
+            assert nonce_s != first_nonce
+        }
+        // Compute the AUTH with the wrong PSK over the real transcript.
+        let bad_mat = handshake_material(psk_wrong.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, "00112233445566778899aabbccddeeff", nonce_s)
+        let (s2, acts) = step(move s1, Message.Auth { v: VERSION, mac: bad_mat.auth_mac })
+        assert s2.failures() == round + 1u64
+        if round < 2u64 {
+            assert s2.phase() == Phase.AwaitHello
+            assert acts.len() == 1u64
+            match act_at(acts, 0u64) {
+                .Send(Message.AuthFail { attempts_left, .. }) => assert attempts_left == 2u64 - round,
+                _ => assert false,
+            }
+            assert s2.peer() == Option.None
+        } else {
+            assert s2.phase() == Phase.Closing
+            assert s2.close_reason() == "auth_locked"
+            assert acts.len() == 3u64
+            match act_at(acts, 0u64) {
+                .Send(Message.AuthFail { attempts_left, .. }) => assert attempts_left == 0u64,
+                _ => assert false,
+            }
+            match act_at(acts, 1u64) {
+                .Send(Message.Error { code, .. }) => assert code == ErrorCode.AuthLocked.to_u64(),
+                _ => assert false,
+            }
+            assert act_at(acts, 2u64) == Action.Close
+        }
+        s = s2
+    }
+    // After the third failure the connection is Closing and ignores all further frames.
+    let (s_end, acts) = step(move s, hello.clone())
+    assert s_end.phase() == Phase.Closing
+    assert acts.is_empty()
+    let (s_end2, acts2) = step(move s_end, Message.Ping { v: VERSION, seq: 1u64, ts_ms: 1u64 })
+    assert s_end2.phase() == Phase.Closing
+    assert acts2.is_empty()
+
+    // Two failures followed by a correct AUTH still succeed; the failure counter stays at 2.
+    let s = srv_with(TEST_PSK, TEST_SEED_S)?
+    for _ in 0..2u64 {
+        let (s1, acts) = step(move s, hello.clone())
+        let nonce_s = expect_challenge(acts)
+        let bad_mat = handshake_material(psk_wrong.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, "00112233445566778899aabbccddeeff", nonce_s)
+        let (s2, acts2) = step(move s1, Message.Auth { v: VERSION, mac: bad_mat.auth_mac })
+        assert s2.phase() == Phase.AwaitHello
+        s = s2
+    }
+    let (s3, acts) = step(move s, hello.clone())
+    let nonce_s3 = expect_challenge(acts)
+    let good_mat = handshake_material(psk_bytes().view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, "00112233445566778899aabbccddeeff", nonce_s3)
+    let (s4, acts4) = step(move s3, Message.Auth { v: VERSION, mac: good_mat.auth_mac })
+    assert s4.phase() == Phase.Ready
+    assert s4.failures() == 2u64
+    match expect_send(acts4) {
+        .AuthOk { session_id, server_mac, .. } => {
+            assert session_id == good_mat.session_id
+            assert server_mac == good_mat.server_mac
+        }
+        _ => assert false,
+    }
+}
+
+test "tampered identity, nonces, or MAC in AUTH are rejected" {
+    let psk = psk_bytes()
+    let nb = "00112233445566778899aabbccddeeff"
+    let ns_tag: [u8; 32] = std.crypto.hmac_sha256(seed_s_bytes().view_of(), bytes_of("bloodnet-v2 nonce|s|1").view_of())
+    let real_ns = std.enc.hex_str(ns_tag[0..16])
+    // MAC for the untampered identity and the server's real challenge nonce.
+    let honest = handshake_material(psk.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, nb, real_ns)
+
+    // Each case sends a HELLO with one tampered field, receives the honest challenge, then sends
+    // the AUTH computed over the untampered transcript.
+    let cases: Vec<Message> = [
+        Message.Hello { v: VERSION, id: "web-02", host: "web-01.internal", os: "linux", arch: "x86_64", pid: 4242u64, nonce_b: nb.clone() },
+        Message.Hello { v: VERSION, id: "web-01", host: "other.internal", os: "linux", arch: "x86_64", pid: 4242u64, nonce_b: nb.clone() },
+        Message.Hello { v: VERSION, id: "web-01", host: "web-01.internal", os: "windows", arch: "x86_64", pid: 4242u64, nonce_b: nb.clone() },
+        Message.Hello { v: VERSION, id: "web-01", host: "web-01.internal", os: "linux", arch: "aarch64", pid: 4242u64, nonce_b: nb.clone() },
+        Message.Hello { v: VERSION, id: "web-01", host: "web-01.internal", os: "linux", arch: "x86_64", pid: 4243u64, nonce_b: nb.clone() },
+        Message.Hello { v: VERSION, id: "web-01", host: "web-01.internal", os: "linux", arch: "x86_64", pid: 4242u64, nonce_b: "10112233445566778899aabbccddeeff" },
+    ]
+    for hello in move cases {
+        let (srv, acts) = step(srv_with(TEST_PSK, TEST_SEED_S)?, hello)
+        let nonce_s = expect_challenge(acts)
+        assert nonce_s == real_ns
+        let (srv2, acts2) = step(move srv, Message.Auth { v: VERSION, mac: honest.auth_mac.clone() })
+        assert srv2.phase() == Phase.AwaitHello
+        assert srv2.failures() == 1u64
+        match act_at(acts2, 0u64) {
+            .Send(Message.AuthFail { attempts_left, .. }) => assert attempts_left == 2u64,
+            _ => assert false,
+        }
+    }
+
+    // Client side: the bot signs the nonce it receives. A substituted Challenge nonce yields a
+    // MAC the real server rejects.
+    let (bot, acts) = start(bot_with(TEST_PSK, TEST_SEED_B)?)
+    let hello_b = expect_send(acts)
+    let nonce_b = match hello_b.clone() {
+        .Hello { nonce_b, .. } => nonce_b,
+        _ => "",
+    }
+    let (srv, acts) = step(srv_with(TEST_PSK, TEST_SEED_S)?, hello_b.clone())
+    let real_srv_ns = expect_challenge(acts)
+    let fake_ns = "00000000000000000000000000000001"
+    assert fake_ns != real_srv_ns
+    let (bot2, acts2) = step(move bot, Message.Challenge { v: VERSION, nonce_s: fake_ns.clone() })
+    let sent_mac = match expect_send(acts2) {
+        .Auth { mac, .. } => mac,
+        _ => "",
+    }
+    let fake_mat = handshake_material(psk.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, nonce_b, fake_ns)
+    assert sent_mac == fake_mat.auth_mac
+    assert sent_mac != handshake_material(psk.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, nonce_b, real_srv_ns).auth_mac
+    let (srv2, acts3) = step(move srv, Message.Auth { v: VERSION, mac: sent_mac })
+    assert srv2.failures() == 1u64
+    assert srv2.phase() == Phase.AwaitHello
+    assert act_at(acts3, 0u64) != Action.Close
+
+    // Flipping one hex digit of a valid MAC is rejected, and the failures accumulate.
+    let s = srv_with(TEST_PSK, TEST_SEED_S)?
+    let (s1, acts1) = step(move s, hello_b.clone())
+    let ns1 = expect_challenge(acts1)
+    let mat1 = handshake_material(psk.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, nonce_b, ns1)
+    let flipped_mac = if mat1.auth_mac.byte(0u64) == '0' { concat("1", mat1.auth_mac[1..64].clone()) } else { concat("0", mat1.auth_mac[1..64].clone()) }
+    assert flipped_mac != mat1.auth_mac
+    let (s2, acts2) = step(move s1, Message.Auth { v: VERSION, mac: flipped_mac })
+    assert s2.failures() == 1u64
+    assert s2.phase() == Phase.AwaitHello
+    match act_at(acts2, 0u64) {
+        .Send(Message.AuthFail { attempts_left, .. }) => assert attempts_left == 2u64,
+        _ => assert false,
+    }
+    // Garbage MAC formats count as failures too (no format oracle).
+    let (s3, acts3) = step(move s2, hello_b.clone())
+    let _ns2 = expect_challenge(acts3)
+    let (s4, acts4) = step(move s3, Message.Auth { v: VERSION, mac: "zz" })
+    assert s4.failures() == 2u64
+    assert s4.phase() == Phase.AwaitHello
+    match act_at(acts4, 0u64) {
+        .Send(Message.AuthFail { attempts_left, .. }) => assert attempts_left == 1u64,
+        _ => assert false,
+    }
+    let (s5, acts5) = step(move s4, hello_b.clone())
+    let ns3 = expect_challenge(acts5)
+    let mat3 = handshake_material(psk.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, nonce_b, ns3)
+    let (s6, acts6) = step(move s5, Message.Auth { v: VERSION, mac: mat3.auth_mac })
+    assert s6.phase() == Phase.Ready
+    assert s6.failures() == 2u64
+    match act_at(acts6, 0u64) {
+        .Send(Message.AuthOk { session_id, server_mac, .. }) => {
+            assert session_id == mat3.session_id
+            assert server_mac == mat3.server_mac
+        }
+        _ => assert false,
+    }
+}
+
+test "tampered AUTH_OK and wrong server MAC are rejected by the bot" {
+    // Clean exchange reaches Ready on both sides.
+    let (srv_ready, bot_wait, ok, mat) = to_auth_ok()?
+    assert srv_ready.is_ready()
+    assert bot_wait.phase() == Phase.AwaitAuth
+    assert ok == Message.AuthOk { v: VERSION, session_id: mat.session_id.clone(), server_mac: mat.server_mac.clone() }
+    let (bot_ready, acts) = step(move bot_wait, ok.clone())
+    assert bot_ready.phase() == Phase.Ready
+    assert acts.is_empty()
+    assert bot_ready.session_id() == Option.Some(mat.session_id.clone())
+
+    // Flip the first hex digit of server_mac.
+    let bad_mac = if mat.server_mac.byte(0u64) == '0' { concat("1", mat.server_mac[1..64].clone()) } else { concat("0", mat.server_mac[1..64].clone()) }
+    assert bad_mac != mat.server_mac
+    let (_, bot_wait2, _, mat2) = to_auth_ok()?
+    let (b2, acts2) = step(move bot_wait2, Message.AuthOk { v: VERSION, session_id: mat2.session_id.clone(), server_mac: bad_mac })
+    assert b2.phase() == Phase.Closing
+    expect_fail(acts2, ErrorCode.AuthFailed)
+    assert b2.session() == Option.None
+    assert b2.session_id() == Option.None
+
+    // Wrong session id with a valid server_mac.
+    let (_, bot_wait3, ok3, mat3) = to_auth_ok()?
+    let wrong_sid = "00000000000000000000000000000000"
+    assert wrong_sid != mat3.session_id
+    let (b3, acts3) = step(move bot_wait3, Message.AuthOk { v: VERSION, session_id: wrong_sid, server_mac: mat3.server_mac.clone() })
+    assert b3.phase() == Phase.Closing
+    expect_fail(acts3, ErrorCode.AuthFailed)
+    assert b3.session() == Option.None
+    let _ = ok3
+
+    // AuthOk before any challenge is unexpected.
+    let (b4, acts4) = step(bot_with(TEST_PSK, TEST_SEED_B)?, ok)
+    assert b4.phase() == Phase.Closing
+    expect_fail(acts4, ErrorCode.UnexpectedMessage)
+}
+
+test "replayed handshake transcripts and nonce reflection are rejected" {
+    let psk = psk_bytes()
+    let nb = "00112233445566778899aabbccddeeff"
+    let hello = Message.Hello { v: VERSION, id: "web-01", host: "web-01.internal", os: "linux", arch: "x86_64", pid: 4242u64, nonce_b: nb.clone() }
+
+    // Session 1 on server seed S: capture AUTH and AUTH_OK.
+    let (s1, acts) = step(srv_with(TEST_PSK, TEST_SEED_S)?, hello.clone())
+    let ns1 = expect_challenge(acts)
+    let m1 = handshake_material(psk.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, nb, ns1)
+    let captured_auth = Message.Auth { v: VERSION, mac: m1.auth_mac.clone() }
+    let (s2, acts) = step(move s1, captured_auth.clone())
+    assert s2.phase() == Phase.Ready
+    let captured_ok = expect_send(acts)
+
+    // Replay 1 (hazard, tested so the requirement stays visible): a fresh server that reuses the
+    // same nonce seed derives the same CHALLENGE nonce, so the captured AUTH still verifies.
+    // Nonce seeds must therefore be fresh entropy per connection/process (random_seed_hex).
+    let (s3, acts3) = step(srv_with(TEST_PSK, TEST_SEED_S)?, hello.clone())
+    let ns2 = expect_challenge(acts3)
+    assert ns2 == ns1
+    let (s4, acts4) = step(move s3, captured_auth.clone())
+    assert s4.phase() == Phase.Ready
+    assert act_at(acts4, 0u64) != Action.Close
+
+    // Replay 2 (defense): with a unique server nonce seed the challenge differs and the captured
+    // AUTH is rejected.
+    let (s5, acts5) = step(srv_with(TEST_PSK, TEST_SEED_B)?, hello.clone())
+    let ns3 = expect_challenge(acts5)
+    assert ns3 != ns1
+    let (s6, acts6) = step(move s5, captured_auth.clone())
+    assert s6.phase() == Phase.AwaitHello
+    assert s6.failures() == 1u64
+    match act_at(acts6, 0u64) {
+        .Send(Message.AuthFail { attempts_left, .. }) => assert attempts_left == 2u64,
+        _ => assert false,
+    }
+
+    // Replay 3: a server reflects the bot's own nonce as the challenge.
+    let (b1, acts) = start(bot_with(TEST_PSK, TEST_SEED_B)?)
+    let bot_hello = expect_send(acts)
+    let real_nb = match bot_hello.clone() {
+        .Hello { nonce_b, .. } => nonce_b,
+        _ => "",
+    }
+    let (b2, acts) = step(move b1, Message.Challenge { v: VERSION, nonce_s: real_nb.clone() })
+    assert b2.phase() == Phase.Closing
+    expect_fail(acts, ErrorCode.AuthFailed)
+
+    // Replay 4: captured AUTH_OK from session 1 replayed to a fresh bot handshake.
+    let (b3, acts) = start(bot_with(TEST_PSK, TEST_SEED_B)?)
+    let hello3 = expect_send(acts)
+    let (s7, acts7) = step(srv_with(TEST_PSK, TEST_SEED_S)?, hello3)
+    let chal3 = expect_send(acts7)
+    let (b4, acts) = step(move b3, chal3)
+    let auth3 = expect_send(acts)
+    let (s8, acts8) = step(move s7, auth3)
+    assert s8.phase() == Phase.Ready
+    let fresh_ok = expect_send(acts8)
+    assert fresh_ok != captured_ok
+    let (b5, acts5) = step(move b4, captured_ok)
+    assert b5.phase() == Phase.Closing
+    expect_fail(acts5, ErrorCode.AuthFailed)
+    assert b5.session() == Option.None
+    assert b5.session_id() == Option.None
+
+    // A valid AUTH under a different bot nonce does not match this transcript.
+    let m_other = handshake_material(psk.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, "10112233445566778899aabbccddeeff", ns1)
+    assert m_other.auth_mac != m1.auth_mac
+    assert m_other.server_mac != m1.server_mac
+    // Captured AUTH from a different identity (nonce_b differs) is also rejected by the new server.
+    let (s9, acts9) = step(srv_with(TEST_PSK, TEST_SEED_S)?, hello.clone())
+    let _ns9 = expect_challenge(acts9)
+    let tampered = handshake_material(psk.view_of(), "web-01", "web-01.internal", "linux", "x86_64", 4242u64, "10112233445566778899aabbccddeeff", ns1)
+    let (s10, acts10) = step(move s9, Message.Auth { v: VERSION, mac: tampered.auth_mac })
+    assert s10.phase() == Phase.AwaitHello
+    assert s10.failures() == 1u64
+    match act_at(acts10, 0u64) {
+        .Send(Message.AuthFail { attempts_left, .. }) => assert attempts_left == 2u64,
+        _ => assert false,
+    }
+    let _ = (s4, s6)
+}
+
+test "bots and servers reject out-of-phase messages and wrong versions" {
+    // Server awaits HELLO; a TASK is unexpected and fatal.
+    let (s, acts) = step(srv_with(TEST_PSK, TEST_SEED_S)?, Message.Task { v: VERSION, task_id: 1u64, op: "ping", arg: "", data: "" })
+    assert s.phase() == Phase.Closing
+    expect_fail(acts, ErrorCode.UnexpectedMessage)
+
+    // Server AwaitAuth receiving a second HELLO is unexpected.
+    let hello = Message.Hello { v: VERSION, id: "web-01", host: "h", os: "linux", arch: "x86_64", pid: 1u64, nonce_b: "00112233445566778899aabbccddeeff" }
+    let (s2, _) = step(srv_with(TEST_PSK, TEST_SEED_S)?, hello.clone())
+    let (s3, acts3) = step(move s2, hello.clone())
+    assert s3.phase() == Phase.Closing
+    expect_fail(acts3, ErrorCode.UnexpectedMessage)
+
+    // Bad HELLO fields are protocol violations.
+    let (s4, acts4) = step(srv_with(TEST_PSK, TEST_SEED_S)?, Message.Hello { v: VERSION, id: "", host: "h", os: "linux", arch: "x86_64", pid: 1u64, nonce_b: "00112233445566778899aabbccddeeff" })
+    assert s4.phase() == Phase.Closing
+    expect_fail(acts4, ErrorCode.ProtocolViolation)
+    let (s5, acts5) = step(srv_with(TEST_PSK, TEST_SEED_S)?, Message.Hello { v: VERSION, id: "a", host: "h", os: "linux", arch: "x86_64", pid: 1u64, nonce_b: "nothex" })
+    assert s5.phase() == Phase.Closing
+    expect_fail(acts5, ErrorCode.ProtocolViolation)
+    let (s6, acts6) = step(srv_with(TEST_PSK, TEST_SEED_S)?, Message.Hello { v: VERSION, id: "a\nb", host: "h", os: "linux", arch: "x86_64", pid: 1u64, nonce_b: "00112233445566778899aabbccddeeff" })
+    assert s6.phase() == Phase.Closing
+    expect_fail(acts6, ErrorCode.ProtocolViolation)
+
+    // Bot that has not started rejects anything.
+    let (b, acts) = step(bot_with(TEST_PSK, TEST_SEED_B)?, Message.Challenge { v: VERSION, nonce_s: "ffeeddccbbaa99887766554433221100" })
+    assert b.phase() == Phase.Closing
+    expect_fail(acts, ErrorCode.UnexpectedMessage)
+
+    // Bot after HELLO: expects CHALLENGE. A TASK is unexpected; a second CHALLENGE is a duplicate.
+    let (b1, _) = start(bot_with(TEST_PSK, TEST_SEED_B)?)
+    let (b2, acts) = step(move b1, Message.Task { v: VERSION, task_id: 1u64, op: "ping", arg: "", data: "" })
+    assert b2.phase() == Phase.Closing
+    expect_fail(acts, ErrorCode.UnexpectedMessage)
+
+    let (b3, _) = start(bot_with(TEST_PSK, TEST_SEED_B)?)
+    let (b4, acts) = step(move b3, Message.Challenge { v: VERSION, nonce_s: "ffeeddccbbaa99887766554433221100" })
+    assert b4.phase() == Phase.AwaitAuth
+    let (b5, acts) = step(move b4, Message.Challenge { v: VERSION, nonce_s: "ffeeddccbbaa99887766554433221101" })
+    assert b5.phase() == Phase.Closing
+    expect_fail(acts, ErrorCode.UnexpectedMessage)
+
+    // Ready phase: handshake messages are fatal; role violations are fatal.
+    let (srv, bot) = established()?
+    let (s7, acts7) = step(move srv, Message.Hello { v: VERSION, id: "web-01", host: "h", os: "linux", arch: "x86_64", pid: 1u64, nonce_b: "00112233445566778899aabbccddeeff" })
+    assert s7.phase() == Phase.Closing
+    expect_fail(acts7, ErrorCode.UnexpectedMessage)
+    let (srv2, bot2) = established()?
+    let (s8, acts8) = step(move srv2, Message.Task { v: VERSION, task_id: 1u64, op: "ping", arg: "", data: "" })
+    assert s8.phase() == Phase.Closing
+    expect_fail(acts8, ErrorCode.ProtocolViolation)
+    let (b6, acts6) = step(move bot, Message.Result { v: VERSION, task_id: 1u64, ok: true, output: "", data: "" })
+    assert b6.phase() == Phase.Closing
+    expect_fail(acts6, ErrorCode.ProtocolViolation)
+    let (b7, acts7) = step(move bot2, Message.Task { v: VERSION, task_id: 0u64, op: "ping", arg: "", data: "" })
+    assert b7.phase() == Phase.Closing
+    expect_fail(acts7, ErrorCode.ProtocolViolation)
+
+    // Wrong version passed directly to step is rejected before phase handling.
+    let (srv3, bot3) = established()?
+    let (s9, acts9) = step(move srv3, Message.Ping { v: 1u64, seq: 1u64, ts_ms: 1u64 })
+    assert s9.phase() == Phase.Closing
+    expect_fail(acts9, ErrorCode.UnsupportedVersion)
+    let (b8, acts8) = step(move bot3, Message.Ping { v: 3u64, seq: 1u64, ts_ms: 1u64 })
+    assert b8.phase() == Phase.Closing
+    expect_fail(acts8, ErrorCode.UnsupportedVersion)
+}
+
+test "constructors validate PSK, seed, and identity" {
+    assert srv_try("", TEST_SEED_S) == Option.Some(ProtoError.BadPsk)
+    assert srv_try("00112233", TEST_SEED_S) == Option.Some(ProtoError.BadPsk)
+    assert srv_try("00112233445566778899aabbccddee", TEST_SEED_S) == Option.Some(ProtoError.BadPsk)
+    assert srv_try("zz112233445566778899aabbccddeeff", TEST_SEED_S) == Option.Some(ProtoError.BadPsk)
+    assert srv_try(TEST_PSK, "") == Option.Some(ProtoError.BadSeed)
+    assert srv_try(TEST_PSK, "aabb") == Option.Some(ProtoError.BadSeed)
+    assert srv_try(TEST_PSK, concat(repeat_text("a", 62u64), "zz")) == Option.Some(ProtoError.BadSeed)
+    assert srv_try(TEST_PSK, TEST_SEED_S) == Option.None
+
+    // A 16-byte PSK is the minimum and is accepted.
+    assert srv_try("00112233445566778899aabbccddeeff", TEST_SEED_S) == Option.None
+    // 32 bytes and anything longer is accepted.
+    assert srv_try(repeat_text("ab", 48u64), TEST_SEED_S) == Option.None
+
+    let bad_id = Identity { id: "", host: "h", os: "linux", arch: "x86_64", pid: 1u64 }
+    assert bot_try(TEST_PSK, TEST_SEED_B, bad_id) == Option.Some(ProtoError.BadIdentity)
+    let long_id = Identity { id: repeat_text("x", 65u64), host: "h", os: "linux", arch: "x86_64", pid: 1u64 }
+    assert bot_try(TEST_PSK, TEST_SEED_B, long_id) == Option.Some(ProtoError.BadIdentity)
+    let ctrl_host = Identity { id: "web-01", host: "a\tb", os: "linux", arch: "x86_64", pid: 1u64 }
+    assert bot_try(TEST_PSK, TEST_SEED_B, ctrl_host) == Option.Some(ProtoError.BadIdentity)
+    assert bot_try(TEST_PSK, TEST_SEED_B, test_identity()) == Option.None
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Ready-phase state machine
+// ---------------------------------------------------------------------------------------------
+
+test "task and result delivery, heartbeat echo, and non-fatal errors while Ready" {
+    let (srv, bot) = established()?
+    // TASK to bot -> DeliverTask.
+    let (bot, acts) = step(move bot, Message.Task { v: VERSION, task_id: 7u64, op: "exec", arg: "uname -a", data: "" })
+    assert bot.phase() == Phase.Ready
+    assert acts.len() == 1u64
+    match only_action(acts) {
+        .DeliverTask(t) => {
+            assert t.task_id == 7u64
+            assert t.op == "exec"
+            assert t.arg == "uname -a"
+            assert t.data == ""
+        }
+        _ => assert false,
+    }
+    // RESULT to server -> DeliverResult.
+    let (srv, acts) = step(move srv, Message.Result { v: VERSION, task_id: 7u64, ok: true, output: "Linux box\n", data: "6869" })
+    assert srv.phase() == Phase.Ready
+    match only_action(acts) {
+        .DeliverResult(r) => {
+            assert r.task_id == 7u64
+            assert r.ok
+            assert r.output == "Linux box\n"
+            assert r.data == "6869"
+        }
+        _ => assert false,
+    }
+    // PING -> PONG echo on both roles; PONG -> no action.
+    let (bot, acts) = step(move bot, Message.Ping { v: VERSION, seq: 9u64, ts_ms: 1000u64 })
+    assert bot.phase() == Phase.Ready
+    assert only_action(acts) == Action.Send(Message.Pong { v: VERSION, seq: 9u64, ts_ms: 1000u64 })
+    let (bot, acts) = step(move bot, Message.Pong { v: VERSION, seq: 9u64, ts_ms: 1000u64 })
+    assert bot.phase() == Phase.Ready
+    assert acts.is_empty()
+    let (srv, acts) = step(move srv, Message.Ping { v: VERSION, seq: 10u64, ts_ms: 2000u64 })
+    assert only_action(acts) == Action.Send(Message.Pong { v: VERSION, seq: 10u64, ts_ms: 2000u64 })
+    let (srv, acts) = step(move srv, Message.Pong { v: VERSION, seq: 10u64, ts_ms: 2000u64 })
+    assert acts.is_empty()
+    // Non-fatal (transfer-plane) Error is ignored; state stays Ready.
+    let (srv, acts) = step(move srv, Message.Error { v: VERSION, code: ErrorCode.ChunkDuplicate.to_u64(), detail: "dup" })
+    assert srv.phase() == Phase.Ready
+    assert acts.is_empty()
+    // Transfer-plane messages are routed to Action.Xfer on both roles.
+    let chunk = Message.PutChunk { v: VERSION, xfer_id: "x1", offset: 0u64, data: "00" }
+    let (bot, acts) = step(move bot, chunk.clone())
+    assert bot.phase() == Phase.Ready
+    assert only_action(acts) == Action.Xfer(chunk.clone())
+    let (srv, acts) = step(move srv, chunk.clone())
+    assert srv.phase() == Phase.Ready
+    assert only_action(acts) == Action.Xfer(chunk)
+    let ack = Message.XferAck { v: VERSION, xfer_id: "x1", ok: true, final: false, next_offset: 1u64, code: 0u64, detail: "ok" }
+    let (srv, acts) = step(move srv, ack.clone())
+    assert only_action(acts) == Action.Xfer(ack)
+}
+
+test "close behavior: Bye, fatal Error, local close, and the Closing sink" {
+    // Remote Bye: close without replying.
+    let (srv, bot) = established()?
+    let (bot, acts) = step(move bot, Message.Bye { v: VERSION, reason: "shift change" })
+    assert bot.phase() == Phase.Closing
+    assert bot.close_reason() == "shift change"
+    assert only_action(acts) == Action.Close
+
+    // Fatal Error from peer: close.
+    let (srv, acts) = step(move srv, Message.Error { v: VERSION, code: ErrorCode.FrameTooLarge.to_u64(), detail: "oversize" })
+    assert srv.phase() == Phase.Closing
+    assert srv.close_reason() == "oversize"
+    assert only_action(acts) == Action.Close
+
+    // Local close: Bye then Close, once.
+    let (srv2, bot2) = established()?
+    let (bot2, acts) = close(move bot2, "operator exit")
+    assert bot2.phase() == Phase.Closing
+    assert acts.len() == 2u64
+    assert act_at(acts, 0u64) == Action.Send(Message.Bye { v: VERSION, reason: "operator exit" })
+    assert act_at(acts, 1u64) == Action.Close
+    let (bot2, acts) = close(move bot2, "again")
+    assert acts.is_empty()
+    let (bot2, acts) = step(move bot2, Message.Ping { v: VERSION, seq: 1u64, ts_ms: 1u64 })
+    assert acts.is_empty()
+    assert bot2.phase() == Phase.Closing
+
+    // Closing is a sink for every message kind, including bad frames.
+    let (bot3, _) = established()?
+    let (bot3, _) = close(move bot3, "done")
+    let (bot3, acts) = step(move bot3, Message.Task { v: VERSION, task_id: 1u64, op: "ping", arg: "", data: "" })
+    assert bot3.phase() == Phase.Closing
+    assert acts.is_empty()
+    let (bot3, acts) = step(move bot3, Message.Bye { v: VERSION, reason: "x" })
+    assert acts.is_empty()
+    let (bot4, acts) = ingest_line(move bot3, "not json at all")
+    assert bot4.phase() == Phase.Closing
+    assert acts.is_empty()
+    let _ = srv2
+}
+
+test "ingest_line turns framing failures into Error frames and closes" {
+    let (srv, bot) = established()?
+    let (srv, acts) = ingest_line(move srv, "{broken")
+    assert srv.phase() == Phase.Closing
+    expect_fail(acts, ErrorCode.BadFrame)
+    let (bot, acts) = ingest_line(move bot, "")
+    assert bot.phase() == Phase.Closing
+    expect_fail(acts, ErrorCode.BadFrame)
+
+    // Unsupported version on the wire -> unsupported_version error, Close.
+    let (srv2, _) = established()?
+    let (srv2, acts) = ingest_line(move srv2, "{\"kind\":\"ping\",\"v\":3,\"seq\":1,\"ts_ms\":2}")
+    assert srv2.phase() == Phase.Closing
+    expect_fail(acts, ErrorCode.UnsupportedVersion)
+    // In AwaitHello, a bad frame also closes.
+    let (s, acts) = ingest_line(srv_with(TEST_PSK, TEST_SEED_S)?, "[]")
+    assert s.phase() == Phase.Closing
+    expect_fail(acts, ErrorCode.BadFrame)
+    assert frame_error_message(FrameError.Empty) == Message.Error { v: VERSION, code: ErrorCode.BadFrame.to_u64(), detail: "empty frame" }
+    match frame_error_message(FrameError.TooLarge { size: 9u64 }) {
+        .Error { code, .. } => assert code == ErrorCode.FrameTooLarge.to_u64(),
+        _ => assert false,
+    }
+    match frame_error_message(FrameError.BadVersion { found: 7u64 }) {
+        .Error { code, .. } => assert code == ErrorCode.UnsupportedVersion.to_u64(),
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Chunked transfer
+// ---------------------------------------------------------------------------------------------
+
+test "PUT transfer: 70 KB file reassembles and verifies with sha256" {
+    let payload = pattern_bytes(70_000u64)
+    let want_digest = digest_hex(DIGEST_SHA256, payload.view_of()) ?? ""
+    assert want_digest.len() == 64u64
+    assert needs_chunked(payload.len())
+    assert !needs_chunked(65_536u64)
+    assert needs_chunked(65_537u64)
+
+    let s0 = must_out(OutXfer.new_put("put00001", 5u64, "/tmp/out.bin", payload.clone(), DIGEST_SHA256))
+    assert s0.phase() == OutPhase.Begin
+    let rx0 = XferReceiver.new()
+    let s = s0
+    let rx = rx0
+    let chunks = 0u64
+    let finished = false
+    let done: Option<CompletedXfer> = Option.None
+    let done_kind = XferKind.Get
+    let done_task = 0u64
+    let done_path = ""
+    let done_digest = ""
+    let done_len = 0u64
+    let done_equal = false
+    let begin_line_len = 0u64
+    let max_chunk_len = 0u64
+    let total = 70_000u64
+
+    for _ in 0..32u64 {
+        if finished { break }
+        let (s1, maybe) = s.poll()
+        s = s1
+        match maybe {
+            .None => break,
+            .Some(msg) => {
+                let line = encode_frame(msg.clone())
+                assert line.len() <= MAX_FRAME + 1u64
+                let expect_next = 0u64
+                let is_end = false
+                match msg {
+                    .PutBegin { total_size, .. } => {
+                        assert total_size == total
+                        begin_line_len = line.len()
+                    }
+                    .PutChunk { offset, data, .. } => {
+                        let raw_len = data.len() / 2u64
+                        assert raw_len <= MAX_CHUNK
+                        if raw_len > max_chunk_len { max_chunk_len = raw_len }
+                        assert offset == chunks * MAX_CHUNK
+                        expect_next = offset + raw_len
+                        chunks += 1u64
+                    }
+                    .PutEnd { digest, .. } => {
+                        assert digest == want_digest
+                        expect_next = total
+                        is_end = true
+                    }
+                    _ => assert false,
+                }
+                let (rx1, out) = rx.handle(msg)
+                rx = rx1
+                let (aok, acode, anext) = ack_fields(out)
+                assert aok
+                assert acode == CODE_OK
+                assert anext == expect_next
+                assert ack_is_final(out) == is_end
+                let ack = must_ack(out)
+                let err: Option<ErrorCode> = out.error
+                assert err == Option.None
+                let d = take_done(move out)
+                match d {
+                    .Some(c) => {
+                        finished = true
+                        done_kind = c.kind
+                        done_task = c.task_id
+                        done_path = c.path.clone()
+                        done_digest = c.digest.clone()
+                        done_len = c.data.len()
+                        done_equal = c.data == payload
+                    }
+                    .None => {}
+                }
+                let s2 = s.on_ack(ack)
+                s = s2
+            }
+        }
+    }
+    assert finished
+    assert s.phase() == OutPhase.Done
+    assert s.is_done()
+    assert s.offset() == 70_000u64
+    assert chunks == 5u64
+    assert max_chunk_len == MAX_CHUNK
+    assert done_kind == XferKind.Put
+    assert done_task == 5u64
+    assert done_path == "/tmp/out.bin"
+    assert done_digest == want_digest
+    assert done_len == 70_000u64
+    assert done_equal
+    assert XferReceiver.active_count(rx) == 0u64
+    assert s.acks() == 6u64
+    // After Done, poll yields nothing.
+    let (s3, more) = s.poll()
+    assert more == Option.None
+    assert s3.is_done()
+    assert begin_line_len > 0u64 && begin_line_len <= MAX_FRAME + 1u64
+    let _ = done
+}
+
+test "GET transfer: blake3 digest, boundary sizes, and empty file" {
+    // 65537 bytes: four full chunks plus one byte.
+    let payload = pattern_bytes(65_537u64)
+    let want = digest_hex(DIGEST_BLAKE3, payload.view_of()) ?? ""
+    let s0 = must_out(OutXfer.new_get("get00001", 10u64, "/etc/passwd", payload.clone(), DIGEST_BLAKE3))
+    let rx = XferReceiver.new()
+    let s = s0
+    let chunks = 0u64
+    let done_data_len = 0u64
+    let done_kind = XferKind.Put
+    let done_path = ""
+    let done_digest = ""
+    let done_equal = false
+    let last_offset = 0u64
+    let last_len = 0u64
+    let saw_begin = false
+    let finished = false
+    for _ in 0..32u64 {
+        if finished { break }
+        let (s1, maybe) = s.poll()
+        s = s1
+        match maybe {
+            .None => break,
+            .Some(msg) => {
+                let is_end_frame = match msg {
+                    .GetEnd { .. } => true,
+                    _ => false,
+                }
+                match msg {
+                    .GetBegin { total_size, digest_alg, .. } => {
+                        assert total_size == 65_537u64
+                        assert digest_alg == DIGEST_BLAKE3
+                        saw_begin = true
+                    }
+                    .GetChunk { offset, data, .. } => {
+                        chunks += 1u64
+                        last_offset = offset
+                        last_len = data.len() / 2u64
+                    }
+                    .GetEnd { digest, .. } => {
+                        assert digest == want
+                        finished = true
+                    }
+                    _ => assert false,
+                }
+                let (rx1, out) = rx.handle(msg)
+                rx = rx1
+                let (aok, acode, _n) = ack_fields(out)
+                assert aok && acode == CODE_OK
+                assert ack_is_final(out) == is_end_frame
+                let ack = must_ack(out)
+                let d = take_done(move out)
+                match d {
+                    .Some(c) => {
+                        done_data_len = c.data.len()
+                        done_kind = c.kind
+                        done_path = c.path.clone()
+                        done_digest = c.digest.clone()
+                        done_equal = c.data == payload
+                    }
+                    .None => {}
+                }
+                let s2 = s.on_ack(ack)
+                s = s2
+            }
+        }
+    }
+    assert saw_begin
+    assert finished
+    assert s.phase() == OutPhase.Done
+    assert chunks == 5u64
+    assert last_offset == 65_536u64
+    assert last_len == 1u64
+    assert done_data_len == 65_537u64
+    assert done_kind == XferKind.Get
+    assert done_path == "/etc/passwd"
+    assert done_digest == want
+    assert done_equal
+    assert XferReceiver.active_count(rx) == 0u64
+
+    // Empty file: BEGIN then END with the empty-input digest, no chunks.
+    let empty: Vec<u8> = Vec.new<u8>()
+    let empty_want = digest_hex(DIGEST_SHA256, empty.view_of()) ?? ""
+    let s0e = must_out(OutXfer.new_put("empty001", 11u64, "/tmp/empty", empty.clone(), DIGEST_SHA256))
+    let rxe = XferReceiver.new()
+    let se = s0e
+    let rxe_cur = rxe
+    let e_done_len = 999u64
+    let e_done_equal = false
+    let e_saw_end = false
+    let e_finished = false
+    for _ in 0..8u64 {
+        if e_finished { break }
+        let (s1, maybe) = se.poll()
+        se = s1
+        match maybe {
+            .Some(msg) => {
+                let is_begin = match msg {
+                    .PutBegin { .. } => true,
+                    _ => false,
+                }
+                match msg {
+                    .PutBegin { total_size, .. } => assert total_size == 0u64,
+                    .PutEnd { .. } => e_saw_end = true,
+                    _ => assert false,
+                }
+                let (rx1, out) = rxe_cur.handle(msg)
+                rxe_cur = rx1
+                let (aok, acode, anext) = ack_fields(out)
+                assert aok && acode == CODE_OK && anext == 0u64
+                assert ack_is_final(out) == !is_begin
+                let ack = must_ack(out)
+                let d = take_done(move out)
+                match d {
+                    .Some(c) => {
+                        e_done_len = c.data.len()
+                        e_done_equal = c.data == empty
+                        assert c.digest == empty_want
+                    }
+                    .None => {}
+                }
+                let s2 = se.on_ack(ack)
+                se = s2
+                if is_begin {
+                    // BEGIN accepted while the sender is already in Ready.
+                }
+            }
+            .None => {
+                e_finished = true
+            }
+        }
+    }
+    assert e_saw_end
+    assert se.phase() == OutPhase.Done
+    assert e_done_len == 0u64
+    assert e_done_equal
+    assert XferReceiver.active_count(rxe_cur) == 0u64
+}
+
+test "receiver rejects out-of-order and duplicate chunks, then completes" {
+    let total = 40_000u64
+    let payload = pattern_bytes(total)
+    let want_digest = digest_hex(DIGEST_SHA256, payload.view_of()) ?? ""
+    let rx0 = XferReceiver.new()
+    let rx = rx0
+
+    // BEGIN.
+    let (rx1, out) = rx.handle(Message.PutBegin { v: VERSION, xfer_id: "reord001", task_id: 3u64, path: "/tmp/r.bin", total_size: total, digest_alg: DIGEST_SHA256 })
+    rx = rx1
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == 0u64
+    assert XferReceiver.active_count(rx) == 1u64
+
+    let c0 = std.enc.hex_str(payload.slice(0u64, 16_384u64).view_of())
+    let c1 = std.enc.hex_str(payload.slice(16_384u64, 32_768u64).view_of())
+    let c2 = std.enc.hex_str(payload.slice(32_768u64, total).view_of())
+
+    // Chunk 1 (offset 16384) arrives before chunk 0: out-of-order, transfer unchanged.
+    let (rx2, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "reord001", offset: 16_384u64, data: c1.clone() })
+    rx = rx2
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.ChunkOutOfOrder.to_u64() && anext == 0u64
+    assert out.error == Option.Some(ErrorCode.ChunkOutOfOrder)
+    assert XferReceiver.active_count(rx) == 1u64
+
+    // Chunk 0 accepted.
+    let (rx3, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "reord001", offset: 0u64, data: c0.clone() })
+    rx = rx3
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == 16_384u64
+
+    // Duplicate of chunk 0: rejected, next_offset stays 16384.
+    let (rx4, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "reord001", offset: 0u64, data: c0.clone() })
+    rx = rx4
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.ChunkDuplicate.to_u64() && anext == 16_384u64
+    assert out.error == Option.Some(ErrorCode.ChunkDuplicate)
+
+    // Skipping ahead to chunk 2 while chunk 1 is missing: out-of-order.
+    let (rx5, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "reord001", offset: 32_768u64, data: c2.clone() })
+    rx = rx5
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.ChunkOutOfOrder.to_u64() && anext == 16_384u64
+
+    // A duplicate offset is reported as a duplicate even with a shorter payload.
+    let (rx6, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "reord001", offset: 0u64, data: "00" })
+    rx = rx6
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.ChunkDuplicate.to_u64() && anext == 16_384u64
+
+    // Now send the missing chunks in order.
+    let (rx7, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "reord001", offset: 16_384u64, data: c1.clone() })
+    rx = rx7
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == 32_768u64
+    let (rx8, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "reord001", offset: 32_768u64, data: c2.clone() })
+    rx = rx8
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == total
+
+    // END with the correct digest completes the file.
+    let (rx9, out) = rx.handle(Message.PutEnd { v: VERSION, xfer_id: "reord001", digest: want_digest.clone() })
+    rx = rx9
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == total
+    assert out.error == Option.None
+    match take_done(move out) {
+        .Some(c) => {
+            assert c.kind == XferKind.Put
+            assert c.xfer_id == "reord001"
+            assert c.task_id == 3u64
+            assert c.path == "/tmp/r.bin"
+            assert c.data == payload
+            assert c.digest == want_digest
+        }
+        .None => assert false,
+    }
+    assert XferReceiver.active_count(rx) == 0u64
+
+    // After completion the transfer is gone: a duplicate chunk or END is not found.
+    let (rx10, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "reord001", offset: 0u64, data: c0 })
+    rx = rx10
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.TransferNotFound.to_u64() && anext == 0u64
+    let (rx11, out) = rx.handle(Message.PutEnd { v: VERSION, xfer_id: "reord001", digest: want_digest })
+    let (aok, acode, _n) = ack_fields(out)
+    assert !aok && acode == ErrorCode.TransferNotFound.to_u64()
+    assert XferReceiver.active_count(rx11) == 0u64
+}
+
+test "receiver detects digest mismatch, drops the transfer, and checks GET digests too" {
+    let total = 1000u64
+    let payload = pattern_bytes(total)
+    let good_digest = digest_hex(DIGEST_SHA256, payload.view_of()) ?? ""
+    let mut_bad = payload.clone()
+    mut_bad[500] = (mut_bad[500].to_u64() ^ 1u64).to_u8()
+    assert mut_bad != payload
+    let bad_hex = std.enc.hex_str(mut_bad.view_of())
+
+    // PUT: corrupted chunk, then END with the digest of the original content -> DigestMismatch.
+    let rx = XferReceiver.new()
+    let (rx1, out) = rx.handle(Message.PutBegin { v: VERSION, xfer_id: "bad00001", task_id: 4u64, path: "/tmp/bad.bin", total_size: total, digest_alg: DIGEST_SHA256 })
+    rx = rx1
+    assert out.error == Option.None
+    let (rx2, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "bad00001", offset: 0u64, data: bad_hex.clone() })
+    rx = rx2
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == total
+    let (rx3, out) = rx.handle(Message.PutEnd { v: VERSION, xfer_id: "bad00001", digest: good_digest.clone() })
+    rx = rx3
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.DigestMismatch.to_u64() && anext == total
+    assert out.error == Option.Some(ErrorCode.DigestMismatch)
+    assert take_done(move out).is_none()
+    // The transfer was dropped.
+    assert XferReceiver.active_count(rx) == 0u64
+    let (rx4, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "bad00001", offset: 0u64, data: bad_hex.clone() })
+    rx = rx4
+    let (aok, acode, _n) = ack_fields(out)
+    assert !aok && acode == ErrorCode.TransferNotFound.to_u64()
+    let (rx5, out) = rx.handle(Message.PutEnd { v: VERSION, xfer_id: "bad00001", digest: good_digest.clone() })
+    let (aok, acode, _n) = ack_fields(out)
+    assert !aok && acode == ErrorCode.TransferNotFound.to_u64()
+    assert XferReceiver.active_count(rx5) == 0u64
+
+    // GET: same content with BLAKE3, digest computed over the untampered payload.
+    let good_blake = digest_hex(DIGEST_BLAKE3, payload.view_of()) ?? ""
+    let rxg = XferReceiver.new()
+    let (rxg1, out) = rxg.handle(Message.GetBegin { v: VERSION, xfer_id: "badget01", task_id: 4u64, path: "/tmp/bad2.bin", total_size: total, digest_alg: DIGEST_BLAKE3 })
+    rxg = rxg1
+    assert out.error == Option.None
+    let (rxg2, out) = rxg.handle(Message.GetChunk { v: VERSION, xfer_id: "badget01", offset: 0u64, data: bad_hex })
+    rxg = rxg2
+    let (aok, acode, _n) = ack_fields(out)
+    assert aok && acode == CODE_OK
+    let (rxg3, out) = rxg.handle(Message.GetEnd { v: VERSION, xfer_id: "badget01", digest: good_blake.clone() })
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.DigestMismatch.to_u64() && anext == total
+    assert out.error == Option.Some(ErrorCode.DigestMismatch)
+    assert take_done(move out).is_none()
+    assert XferReceiver.active_count(rxg3) == 0u64
+
+    // GET with the correct bytes completes; uppercase digest hex is accepted and normalized.
+    let rxg4 = XferReceiver.new()
+    let (rxg5, out) = rxg4.handle(Message.GetBegin { v: VERSION, xfer_id: "goodget1", task_id: 4u64, path: "/tmp/good.bin", total_size: total, digest_alg: DIGEST_BLAKE3 })
+    rxg = rxg5
+    assert out.error == Option.None
+    let (rxg6, out) = rxg.handle(Message.GetChunk { v: VERSION, xfer_id: "goodget1", offset: 0u64, data: std.enc.hex_str(payload.view_of()) })
+    rxg = rxg6
+    assert ack_fields(out).0
+    let upper = good_blake.replace("a", "A").replace("b", "B").replace("c", "C").replace("d", "D").replace("e", "E").replace("f", "F")
+    let (rxg7, out) = rxg.handle(Message.GetEnd { v: VERSION, xfer_id: "goodget1", digest: upper })
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == total
+    assert out.error == Option.None
+    match take_done(move out) {
+        .Some(c) => {
+            assert c.kind == XferKind.Get
+            assert c.data == payload
+            assert c.digest == good_blake
+            assert c.digest_alg == DIGEST_BLAKE3
+        }
+        .None => assert false,
+    }
+    assert XferReceiver.active_count(rxg7) == 0u64
+}
+
+test "receiver validates metadata, sizes, hex, kinds, and capacity" {
+    let rx = XferReceiver.new()
+    // Invalid BEGIN metadata.
+    let bad_begins: Vec<Message> = [
+        Message.PutBegin { v: VERSION, xfer_id: "", task_id: 1u64, path: "/tmp/a", total_size: 10u64, digest_alg: DIGEST_SHA256 },
+        Message.PutBegin { v: VERSION, xfer_id: "BAD ID", task_id: 1u64, path: "/tmp/a", total_size: 10u64, digest_alg: DIGEST_SHA256 },
+        Message.PutBegin { v: VERSION, xfer_id: "UPPER001", task_id: 1u64, path: "/tmp/a", total_size: 10u64, digest_alg: DIGEST_SHA256 },
+        Message.PutBegin { v: VERSION, xfer_id: "abc12345", task_id: 1u64, path: "", total_size: 10u64, digest_alg: DIGEST_SHA256 },
+        Message.PutBegin { v: VERSION, xfer_id: "abc12345", task_id: 0u64, path: "/tmp/a", total_size: 10u64, digest_alg: DIGEST_SHA256 },
+        Message.PutBegin { v: VERSION, xfer_id: "abc12345", task_id: 1u64, path: "/tmp/a", total_size: MAX_TRANSFER + 1u64, digest_alg: DIGEST_SHA256 },
+        Message.PutBegin { v: VERSION, xfer_id: "abc12345", task_id: 1u64, path: "/tmp/a", total_size: 10u64, digest_alg: "md5" },
+        Message.GetBegin { v: VERSION, xfer_id: "abc12345", task_id: 1u64, path: "/tmp/a", total_size: 10u64, digest_alg: "" },
+    ]
+    for m in move bad_begins {
+        let (rx1, out) = rx.handle(m)
+        rx = rx1
+        let (aok, acode, anext) = ack_fields(out)
+        assert !aok && acode == ErrorCode.BadTransferMeta.to_u64() && anext == 0u64
+        assert out.error == Option.Some(ErrorCode.BadTransferMeta)
+    }
+    assert XferReceiver.active_count(rx) == 0u64
+
+    // Valid BEGIN, duplicate BEGIN, then chunk validation.
+    let (rx1, out) = rx.handle(Message.PutBegin { v: VERSION, xfer_id: "val00001", task_id: 2u64, path: "/tmp/v.bin", total_size: 100u64, digest_alg: DIGEST_SHA256 })
+    rx = rx1
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == 0u64
+    let (rx2, out) = rx.handle(Message.PutBegin { v: VERSION, xfer_id: "val00001", task_id: 2u64, path: "/tmp/other.bin", total_size: 5u64, digest_alg: DIGEST_SHA256 })
+    rx = rx2
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.TransferExists.to_u64() && anext == 0u64
+
+    // Unknown transfer id.
+    let (rx3, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "nosuch01", offset: 0u64, data: "00" })
+    rx = rx3
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.TransferNotFound.to_u64() && anext == 0u64
+
+    // Kind mismatch: GET chunk for a PUT transfer, and GET end for a PUT transfer.
+    let (rx4, out) = rx.handle(Message.GetChunk { v: VERSION, xfer_id: "val00001", offset: 0u64, data: "00" })
+    rx = rx4
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.BadTransferKind.to_u64() && anext == 0u64
+    let (rx5, out) = rx.handle(Message.GetEnd { v: VERSION, xfer_id: "val00001", digest: "" })
+    rx = rx5
+    let (aok, acode, _n) = ack_fields(out)
+    assert !aok && acode == ErrorCode.BadTransferKind.to_u64()
+
+    // Bad hex chunk.
+    let (rx6, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "val00001", offset: 0u64, data: "zz" })
+    rx = rx6
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.BadHex.to_u64() && anext == 0u64
+    let (rx7, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "val00001", offset: 0u64, data: "abc" })
+    rx = rx7
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.BadHex.to_u64() && anext == 0u64
+
+    // Empty chunk and oversized chunk.
+    let (rx8, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "val00001", offset: 0u64, data: "" })
+    rx = rx8
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.ChunkSize.to_u64() && anext == 0u64
+    let too_big = repeat_text("00", MAX_CHUNK + 1u64)
+    let (rx9, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "val00001", offset: 0u64, data: too_big })
+    rx = rx9
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.ChunkSize.to_u64() && anext == 0u64
+    // Chunk that passes total_size (100 bytes declared, 101 sent).
+    let (rx10, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "val00001", offset: 0u64, data: repeat_text("00", 101u64) })
+    rx = rx10
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.ChunkSize.to_u64() && anext == 0u64
+
+    // END early is terminal: size mismatch, final ack, transfer dropped.
+    let payload = pattern_bytes(100u64)
+    let digest = digest_hex(DIGEST_SHA256, payload.view_of()) ?? ""
+    let hex = std.enc.hex_str(payload.view_of())
+    let (rx11, out) = rx.handle(Message.PutEnd { v: VERSION, xfer_id: "val00001", digest: digest.clone() })
+    rx = rx11
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.SizeMismatch.to_u64() && anext == 0u64
+    assert ack_is_final(out)
+    assert out.error == Option.Some(ErrorCode.SizeMismatch)
+    assert XferReceiver.active_count(rx) == 0u64
+
+    // The dropped id is free again; send 10 bytes, then a duplicate BEGIN reports next_offset 10.
+    let (rx12, out) = rx.handle(Message.PutBegin { v: VERSION, xfer_id: "val00001", task_id: 2u64, path: "/tmp/v.bin", total_size: 100u64, digest_alg: DIGEST_SHA256 })
+    rx = rx12
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == 0u64 && !ack_is_final(out)
+    let (rx13, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "val00001", offset: 0u64, data: hex[0..20].clone() })
+    rx = rx13
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == 10u64
+    let (rx14, out) = rx.handle(Message.PutBegin { v: VERSION, xfer_id: "val00001", task_id: 2u64, path: "/tmp/v.bin", total_size: 100u64, digest_alg: DIGEST_SHA256 })
+    rx = rx14
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.TransferExists.to_u64() && anext == 10u64
+    let (rx15, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "val00001", offset: 10u64, data: hex[20..200].clone() })
+    rx = rx15
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == 100u64
+
+    // END with a malformed digest is terminal too: bad_hex, final ack, transfer dropped.
+    let (rx16, out) = rx.handle(Message.PutEnd { v: VERSION, xfer_id: "val00001", digest: "abcd" })
+    rx = rx16
+    let (aok, acode, anext) = ack_fields(out)
+    assert !aok && acode == ErrorCode.BadHex.to_u64() && anext == 100u64
+    assert ack_is_final(out)
+    assert out.error == Option.Some(ErrorCode.BadHex)
+    assert XferReceiver.active_count(rx) == 0u64
+
+    // A complete transfer with the correct digest succeeds and produces a final ack.
+    let (rx17, out) = rx.handle(Message.PutBegin { v: VERSION, xfer_id: "val00002", task_id: 2u64, path: "/tmp/v.bin", total_size: 100u64, digest_alg: DIGEST_SHA256 })
+    rx = rx17
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == 0u64 && !ack_is_final(out)
+    let (rx18, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "val00002", offset: 0u64, data: hex.clone() })
+    rx = rx18
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == 100u64 && !ack_is_final(out)
+    let (rx19, out) = rx.handle(Message.PutEnd { v: VERSION, xfer_id: "val00002", digest: digest.clone() })
+    rx = rx19
+    let (aok, acode, anext) = ack_fields(out)
+    assert aok && acode == CODE_OK && anext == 100u64 && ack_is_final(out)
+    match take_done(move out) {
+        .Some(c) => assert c.data == payload,
+        .None => assert false,
+    }
+    assert XferReceiver.active_count(rx) == 0u64
+
+    // Capacity: four active transfers are allowed, the fifth is rejected with TooManyTransfers.
+    let ids = ["cap00001", "cap00002", "cap00003", "cap00004", "cap00005"]
+    for i in 0..5u64 {
+        let (rx1, out) = rx.handle(Message.PutBegin { v: VERSION, xfer_id: ids[i].clone(), task_id: 1u64, path: "/tmp/c.bin", total_size: 4u64, digest_alg: DIGEST_SHA256 })
+        rx = rx1
+        let (aok, acode, _n) = ack_fields(out)
+        if i < 4u64 {
+            assert aok && acode == CODE_OK
+        } else {
+            assert !aok && acode == ErrorCode.TooManyTransfers.to_u64()
+            assert out.error == Option.Some(ErrorCode.TooManyTransfers)
+        }
+    }
+    assert XferReceiver.active_count(rx) == 4u64
+    // Finish one, then a new one fits.
+    let four: Vec<u8> = [0u8, 1u8, 2u8, 3u8]
+    let four_digest = digest_hex(DIGEST_SHA256, four.view_of()) ?? ""
+    let (rx2, out) = rx.handle(Message.PutChunk { v: VERSION, xfer_id: "cap00001", offset: 0u64, data: "00010203" })
+    rx = rx2
+    assert ack_fields(out).0
+    let (rx3, out) = rx.handle(Message.PutEnd { v: VERSION, xfer_id: "cap00001", digest: four_digest })
+    rx = rx3
+    assert ack_fields(out).0
+    assert XferReceiver.active_count(rx) == 3u64
+    let (rx4, out) = rx.handle(Message.PutBegin { v: VERSION, xfer_id: "cap00005", task_id: 1u64, path: "/tmp/c.bin", total_size: 4u64, digest_alg: DIGEST_SHA256 })
+    let (aok, acode, _n) = ack_fields(out)
+    assert aok && acode == CODE_OK
+    assert XferReceiver.active_count(rx4) == 4u64
+    // Non-transfer messages are ignored by the receiver.
+    let (rx5, out) = rx4.handle(Message.Ping { v: VERSION, seq: 1u64, ts_ms: 1u64 })
+    assert out.ack == Option.None
+    assert take_done(move out).is_none()
+    assert XferReceiver.active_count(rx5) == 4u64
+}
+
+test "sender handles ack edge cases: reject-resend, stale acks, foreign acks, failure" {
+    let payload = pattern_bytes(100u64)
+    let s0 = must_out(OutXfer.new_put("edge0001", 2u64, "/tmp/e.bin", payload.clone(), DIGEST_SHA256))
+    let (s1, m0) = s0.poll()
+    match m0 {
+        .Some(Message.PutBegin { total_size, .. }) => assert total_size == 100u64,
+        _ => assert false,
+    }
+    assert s1.phase() == OutPhase.Ready
+    let (s2, m1) = s1.poll()
+    match m1 {
+        .Some(Message.PutChunk { offset, data, .. }) => {
+            assert offset == 0u64
+            assert data.len() == 200u64
+        }
+        _ => assert false,
+    }
+    assert s2.phase() == OutPhase.AwaitChunk
+    // While waiting, poll yields nothing.
+    let (s3, m2) = s2.poll()
+    assert m2 == Option.None
+    // Foreign ack is ignored.
+    let s4 = s3.on_ack(ack_msg("other001", true, false, 100u64, ErrorCode.BadFrame))
+    assert s4.phase() == OutPhase.AwaitChunk
+    // An early/duplicate ack (next == offset) is ignored.
+    let s5 = s4.on_ack(ack_msg("edge0001", true, false, 0u64, ErrorCode.InternalError))
+    assert s5.phase() == OutPhase.AwaitChunk
+    // A final END ack while waiting for a chunk is stale and ignored.
+    let s5b = s5.on_ack(ack_msg("edge0001", true, true, 100u64, ErrorCode.InternalError))
+    assert s5b.phase() == OutPhase.AwaitChunk
+    // A rejected chunk ack with next == offset puts the sender back to Ready to resend.
+    let s6 = s5b.on_ack(ack_msg("edge0001", false, false, 0u64, ErrorCode.ChunkSize))
+    assert s6.phase() == OutPhase.Ready
+    assert s6.fail_code() == ErrorCode.ChunkSize.to_u64()
+    let (s7, m3) = s6.poll()
+    match m3 {
+        .Some(Message.PutChunk { offset, .. }) => assert offset == 0u64,
+        _ => assert false,
+    }
+    // An ack with an impossible next_offset fails the transfer.
+    let s8 = s7.on_ack(ack_msg("edge0001", true, false, 50u64, ErrorCode.InternalError))
+    assert s8.phase() == OutPhase.Failed
+    assert s8.is_failed()
+    assert s8.fail_code() == ErrorCode.InternalError.to_u64()
+    let (s9, m4) = s8.poll()
+    assert m4 == Option.None
+    // Non-ack messages are ignored.
+    let s10 = s9.on_ack(Message.Ping { v: VERSION, seq: 1u64, ts_ms: 1u64 })
+    assert s10.is_failed()
+
+    // Clean path with a stale chunk ack during AwaitEnd, then a final rejection.
+    let t0 = must_out(OutXfer.new_put("edge0002", 2u64, "/tmp/e2.bin", payload.clone(), DIGEST_SHA256))
+    let (t1, _) = t0.poll()
+    let (t2, _) = t1.poll()
+    let t3 = t2.on_ack(ack_msg("edge0002", true, false, 100u64, ErrorCode.InternalError))
+    assert t3.phase() == OutPhase.Ready
+    let (t4, end_msg) = t3.poll()
+    match end_msg {
+        .Some(Message.PutEnd { digest, .. }) => assert digest == (digest_hex(DIGEST_SHA256, payload.view_of()) ?? ""),
+        _ => assert false,
+    }
+    assert t4.phase() == OutPhase.AwaitEnd
+    let (t5, none) = t4.poll()
+    assert none == Option.None
+    // A late chunk ack (final == false) arriving during AwaitEnd is ignored.
+    let t6 = t5.on_ack(ack_msg("edge0002", true, false, 100u64, ErrorCode.InternalError))
+    assert t6.phase() == OutPhase.AwaitEnd
+    // Digest mismatch at END fails with the receiver's code.
+    let t7 = t6.on_ack(ack_msg("edge0002", false, true, 100u64, ErrorCode.DigestMismatch))
+    assert t7.phase() == OutPhase.Failed
+    assert t7.fail_code() == ErrorCode.DigestMismatch.to_u64()
+
+    let u0 = must_out(OutXfer.new_put("edge0003", 2u64, "/tmp/e3.bin", payload.clone(), DIGEST_SHA256))
+    let (u1, _) = u0.poll()
+    let (u2, _) = u1.poll()
+    let u3 = u2.on_ack(ack_msg("edge0003", true, false, 100u64, ErrorCode.InternalError))
+    let (u4, _) = u3.poll()
+    let u5 = u4.on_ack(ack_msg("edge0003", true, true, 100u64, ErrorCode.InternalError))
+    assert u5.phase() == OutPhase.Done
+    assert u5.is_done()
+    assert u5.acks() == 2u64
+    let (u6, after) = u5.poll()
+    assert after == Option.None
+    let u7 = u6.on_ack(ack_msg("edge0003", false, true, 0u64, ErrorCode.BadFrame))
+    assert u7.is_done()
+
+    // Constructor validation.
+    assert OutXfer.new_put("", 1u64, "/tmp/x", Vec.new<u8>(), DIGEST_SHA256).is_none()
+    assert OutXfer.new_put("bad id", 1u64, "/tmp/x", Vec.new<u8>(), DIGEST_SHA256).is_none()
+    assert OutXfer.new_put("ok000001", 0u64, "/tmp/x", Vec.new<u8>(), DIGEST_SHA256).is_none()
+    assert OutXfer.new_put("ok000001", 1u64, "", Vec.new<u8>(), DIGEST_SHA256).is_none()
+    assert OutXfer.new_put("ok000001", 1u64, "/tmp/x", Vec.new<u8>(), "sha1").is_none()
+    assert OutXfer.new_get("ok000001", 1u64, "/tmp/x", Vec.new<u8>(), DIGEST_BLAKE3).is_some()
+    assert OutXfer.new_put("ok000001", 1u64, "/tmp/x", Vec.new<u8>(), DIGEST_BLAKE3).is_some()
+
+    // Deterministic transfer ids.
+    let x1 = xfer_id_from(1u64)
+    let x2 = xfer_id_from(1u64)
+    let x3 = xfer_id_from(2u64)
+    assert x1 == x2
+    assert x1 != x3
+    assert x1.len() == 16u64
+    assert valid_xfer_id(x1)
+    assert valid_xfer_id(x3)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Heartbeat and reconnect policy
+// ---------------------------------------------------------------------------------------------
+
+test "reconnect backoff and endpoint rotation are deterministic and bounded" {
+    let endpoints = ["10.0.0.1:4444", "10.0.0.2:4444", "10.0.0.3:4444"]
+    let expected_base = [500u64, 1000u64, 2000u64, 4000u64, 8000u64, 16000u64, 32000u64, 60000u64, 60000u64, 60000u64]
+    for attempt in 0..10u64 {
+        assert backoff_base_ms(attempt) == expected_base[attempt]
+        let (idx, delay) = choose_next_endpoint(endpoints, attempt, 1_700_000_000_000u64, 0x1234_5678u64)
+        assert idx == attempt % 3u64
+        let base = backoff_base_ms(attempt)
+        assert delay >= base / 2u64
+        assert delay <= base
+        // Deterministic: identical inputs, identical outputs.
+        let (idx2, delay2) = choose_next_endpoint(endpoints, attempt, 1_700_000_000_000u64, 0x1234_5678u64)
+        assert idx == idx2 && delay == delay2
+    }
+    // Saturation far past the ceiling.
+    for attempt in [16u64, 50u64, 1_000_000u64] {
+        assert backoff_base_ms(attempt) == BACKOFF_MAX_MS
+        let (idx, delay) = choose_next_endpoint(endpoints, attempt, 5u64, 7u64)
+        assert idx == attempt % 3u64
+        assert delay >= 30_000u64 && delay <= 60_000u64
+    }
+    // Consecutive ranges do not overlap until the cap: attempt n+1's minimum equals attempt n's max.
+    let prev_max = 0u64
+    for attempt in 0..7u64 {
+        let base = backoff_base_ms(attempt)
+        let (_, d1) = choose_next_endpoint(endpoints, attempt, 42u64, 99u64)
+        let (_, d2) = choose_next_endpoint(endpoints, attempt, 42u64, 100u64)
+        assert d1 >= base / 2u64 && d1 <= base
+        assert d2 >= base / 2u64 && d2 <= base
+        if attempt > 0u64 { assert base / 2u64 >= prev_max }
+        prev_max = base
+    }
+    // Jitter uses the seed and the clock: across a handful of seeds/now values delays differ.
+    let distinct = 0u64
+    let first_delay = 0u64
+    for seed in 0..12u64 {
+        let (_, d) = choose_next_endpoint(endpoints, 3u64, 1000u64, seed)
+        if seed == 0u64 {
+            first_delay = d
+        } else if d != first_delay {
+            distinct += 1u64
+        }
+    }
+    assert distinct > 0u64
+    let now_distinct = 0u64
+    let base_d = choose_next_endpoint(endpoints, 4u64, 1000u64, 5u64).1
+    for now in 1001u64..1015u64 {
+        let d = choose_next_endpoint(endpoints, 4u64, now, 5u64).1
+        if d != base_d { now_distinct += 1u64 }
+    }
+    assert now_distinct > 0u64
+
+    // Empty endpoint list.
+    assert choose_next_endpoint([], 0u64, 0u64, 0u64) == (0u64, 0u64)
+    assert next_reconnect([], 0u64, 0u64, 0u64) == Option.None
+
+    // Resolved reconnect target.
+    let target = next_reconnect(endpoints, 4u64, 5000u64, 77u64) ?? ReconnectTarget { endpoint: "", index: 0u64, delay_ms: 0u64, next_attempt: 0u64 }
+    assert target.index == 1u64
+    assert target.endpoint == "10.0.0.2:4444"
+    assert target.next_attempt == 5u64
+    let (idx, delay) = choose_next_endpoint(endpoints, 4u64, 5000u64, 77u64)
+    assert target.index == idx && target.delay_ms == delay && delay >= 4000u64 && delay <= 8000u64
+    // Two endpoints rotate 0,1,0,1.
+    let two = ["a:1", "b:2"]
+    assert choose_next_endpoint(two, 0u64, 0u64, 0u64).0 == 0u64
+    assert choose_next_endpoint(two, 1u64, 0u64, 0u64).0 == 1u64
+    assert choose_next_endpoint(two, 2u64, 0u64, 0u64).0 == 0u64
+    // attempt at the integer ceiling saturates instead of overflowing.
+    let max_target = next_reconnect(two, std.u64.MAX, 0u64, 0u64) ?? ReconnectTarget { endpoint: "", index: 0u64, delay_ms: 0u64, next_attempt: 0u64 }
+    assert max_target.next_attempt == std.u64.MAX
+    assert max_target.delay_ms >= 30_000u64 && max_target.delay_ms <= 60_000u64
+    assert backoff_base_ms(std.u64.MAX) == BACKOFF_MAX_MS
+}
+
+test "heartbeat helpers: due, dead, pong echo, and rtt" {
+    let ping = heartbeat_ping(5u64, 1234u64)
+    assert ping == Message.Ping { v: VERSION, seq: 5u64, ts_ms: 1234u64 }
+    assert heartbeat_due(15_000u64, 0u64)
+    assert heartbeat_due(30_000u64, 15_000u64)
+    assert !heartbeat_due(29_999u64, 15_000u64)
+    assert !heartbeat_due(14_999u64, 0u64)
+    assert !heartbeat_due(100u64, 200u64)
+    assert heartbeat_dead(45_000u64, 0u64)
+    assert !heartbeat_dead(44_999u64, 0u64)
+    assert heartbeat_dead(50_000u64, 5_000u64)
+    assert !heartbeat_dead(1_000u64, 2_000u64)
+    assert rtt_from_pong(2000u64, 1500u64) == 500u64
+    assert rtt_from_pong(1500u64, 1500u64) == 0u64
+    assert rtt_from_pong(1000u64, 1500u64) == 0u64
+    // A PING sent through step comes back as a PONG with identical seq and ts_ms.
+    let (srv, _bot) = established()?
+    let (srv2, acts) = step(move srv, ping)
+    match expect_send(acts) {
+        .Pong { v, seq, ts_ms } => {
+            assert v == VERSION && seq == 5u64 && ts_ms == 1234u64
+        }
+        _ => assert false,
+    }
+    assert srv2.is_ready()
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Entropy helpers and misc
+// ---------------------------------------------------------------------------------------------
+
+test "entropy helpers wrap std.sys.Random and produce well-formed hex" {
+    provide { std.sys.Random.Fixed } {
+        let want = std.rand.stream_bytes(0u64, 32u64)
+        let seed = random_seed_hex()?
+        assert seed == std.enc.hex_str(want.view_of())
+        assert seed.len() == 64u64
+        let psk = new_psk_hex()?
+        assert psk == seed
+        let xid = new_xfer_id()?
+        assert xid == std.enc.hex_str(want.view_of()[0..8])
+        assert xid.len() == 16u64
+        assert valid_xfer_id(xid)
+        // A seed and PSK from the helpers are accepted by the state constructors.
+        let s = srv_with(psk, seed)?
+        assert s.phase() == Phase.AwaitHello
+    }
+}
+
+test "validation helpers cover hex, ids, paths, identity and digests" {
+    assert is_hex("00ffAB")
+    assert !is_hex("0")
+    assert !is_hex("zz")
+    assert is_hex_len("00112233445566778899aabbccddeeff", 32u64)
+    assert !is_hex_len("00112233445566778899aabbccddeeff", 30u64)
+    assert normalize_hex("00FFab") == Option.Some("00ffab")
+    assert normalize_hex("xyz") == Option.None
+    assert valid_xfer_id("abc-123_x")
+    assert !valid_xfer_id("")
+    assert !valid_xfer_id("ABC")
+    assert !valid_xfer_id(repeat_text("a", 33u64))
+    assert valid_path("/tmp/a b/c.bin")
+    assert !valid_path("")
+    assert !valid_path("a\nb")
+    assert !valid_path(repeat_text("p", MAX_PATH_LEN + 1u64))
+    assert valid_identity("web-01", "host", "linux", "x86_64")
+    assert !valid_identity("", "host", "linux", "x86_64")
+    assert !valid_identity("id", "host", "linux", "")
+    assert ensure_eq_digest("sha256", "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert ensure_eq_digest("blake3", "", "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+    assert digest_hex("md5", bytes_of("abc").view_of()) == Option.None
+    assert is_digest_alg("sha256") && is_digest_alg("blake3") && !is_digest_alg("SHA256")
+    // Error codes: names, numbers, fatality.
+    assert ErrorCode.BadFrame.to_u64() == 1000u64
+    assert ErrorCode.AuthLocked.to_u64() == 1005u64
+    assert ErrorCode.ChunkDuplicate.to_u64() == 1106u64
+    assert ErrorCode.DigestMismatch.to_u64() == 1109u64
+    assert ErrorCode.BadHex.to_u64() == 1110u64
+    assert ErrorCode.InternalError.to_u64() == 1200u64
+    assert ErrorCode.DigestMismatch.wire_name() == "digest_mismatch"
+    assert ErrorCode.AuthLocked.is_fatal()
+    assert !ErrorCode.DigestMismatch.is_fatal()
+    assert error_code_is_fatal(1000u64)
+    assert error_code_is_fatal(1006u64)
+    assert !error_code_is_fatal(1109u64)
+    assert !error_code_is_fatal(1110u64)
+    assert error_code_is_fatal(1200u64)
+    assert error_code_is_fatal(9999u64)
+    assert find_byte(bytes_of("abc\ndef").view_of(), 10u8) == Option.Some(3u64)
+    assert find_byte(bytes_of("abc").view_of(), 10u8) == Option.None
+    // Every error code has a distinct number and snake_case name.
+    let codes: Vec<ErrorCode> = [.BadFrame, .FrameTooLarge, .UnsupportedVersion, .UnexpectedMessage, .AuthFailed, .AuthLocked, .ProtocolViolation, .BadHex, .TransferNotFound, .TransferExists, .TooManyTransfers, .BadTransferMeta, .BadTransferKind, .ChunkOutOfOrder, .ChunkDuplicate, .ChunkSize, .SizeMismatch, .DigestMismatch, .InternalError]
+    for i in 0..codes.len() {
+        assert codes[i].wire_name().len() > 0u64
+        for j in 0..codes.len() {
+            if i != j {
+                assert codes[i].to_u64() != codes[j].to_u64()
+                assert codes[i].wire_name() != codes[j].wire_name()
+            }
+        }
+    }
+}
+
+priv fn ensure_eq_digest(alg: str, text: str, want: str) -> bool {
+    let d = digest_hex(alg, bytes_of(text).view_of()) ?? ""
+    d == want
+}

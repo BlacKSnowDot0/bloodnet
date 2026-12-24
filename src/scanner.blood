@@ -1,0 +1,898 @@
+/// High-concurrency asynchronous TCP connect scanner over one `std.sys.Poller` (epoll on Linux,
+/// kqueue on macOS, WSAPoll on Windows). Sockets are started non-blocking with
+/// `std.sys.Net.connect_start`, registered writable, completed with `connect_finish` when the
+/// poller reports readiness, and closed immediately. No thread is spent per target.
+namespace scanner;
+
+pub const DEFAULT_CONCURRENCY: u64 = 1024u64
+/// Hard ceiling on simultaneously open scan sockets. The benchmark host has a soft
+/// `RLIMIT_NOFILE` of 4096; 3000 leaves headroom for stdio, the epoll descriptor and process fd.
+pub const MAX_CONCURRENCY: u64 = 3000u64
+pub const DEFAULT_TIMEOUT_MS: u64 = 1000u64
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000u64
+pub const DEFAULT_BANNER_TIMEOUT_MS: u64 = 150u64
+pub const MAX_BANNER_TIMEOUT_MS: u64 = 60_000u64
+pub const BANNER_MAX_BYTES: u64 = 256u64
+
+/// One open TCP port found by a scan. `latency_ms` is the wall time from `connect_start` until
+/// the handshake completed (`connect_finish` or immediate `Connected`). `banner` is the printable
+/// ASCII preview (trailing whitespace trimmed) of the first chunk read from the service, up to
+/// 256 bytes, or `None` when banner grabbing is disabled, no data arrived before the banner
+/// timeout, or the peer closed without sending anything.
+pub struct ScanHit {
+    pub ip: str,
+    pub port: u16,
+    pub latency_ms: f64,
+    pub banner: Option<str>,
+}
+
+/// Scanner tuning. Zero fields are normalized: `concurrency` 0 becomes 1, `timeout_ms` 0 becomes
+/// 1, `banner_timeout_ms` 0 becomes 1. Values above the public maxima are clamped.
+@derive(Copy)
+pub struct ScanOptions {
+    pub concurrency: u64 = 1024u64,
+    pub timeout_ms: u64 = 1000u64,
+    pub banners: bool = false,
+    pub banner_timeout_ms: u64 = 150u64,
+}
+
+/// Outcome counts. Every tested port ends in exactly one bucket: `open + refused + timed_out +
+/// failed == tested`.
+@derive(Copy, std.Eq, std.Show)
+pub struct ScanStats {
+    pub tested: u64,
+    pub open: u64,
+    pub refused: u64,
+    pub timed_out: u64,
+    pub failed: u64,
+    pub elapsed_ns: u64,
+}
+
+/// Hits plus the accounting for the scan.
+pub struct ScanReport {
+    pub hits: Vec<ScanHit>,
+    pub stats: ScanStats,
+}
+
+pub fn ScanOptions.new() -> ScanOptions {
+    ScanOptions {
+        concurrency: DEFAULT_CONCURRENCY,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        banners: false,
+        banner_timeout_ms: DEFAULT_BANNER_TIMEOUT_MS,
+    }
+}
+
+pub fn clamp_concurrency(n: u64) -> u64 {
+    if n == 0u64 { 1u64 } else if n > MAX_CONCURRENCY { MAX_CONCURRENCY } else { n }
+}
+
+pub fn normalize_options(o: ScanOptions) -> ScanOptions {
+    let concurrency: u64 = clamp_concurrency(o.concurrency)
+    let timeout_ms: u64 = if o.timeout_ms == 0u64 {
+        1u64
+    } else if o.timeout_ms > MAX_TIMEOUT_MS {
+        MAX_TIMEOUT_MS
+    } else {
+        o.timeout_ms
+    }
+    let banner_timeout_ms: u64 = if o.banner_timeout_ms == 0u64 {
+        1u64
+    } else if o.banner_timeout_ms > MAX_BANNER_TIMEOUT_MS {
+        MAX_BANNER_TIMEOUT_MS
+    } else {
+        o.banner_timeout_ms
+    }
+    ScanOptions {
+        concurrency,
+        timeout_ms,
+        banners: o.banners,
+        banner_timeout_ms,
+    }
+}
+
+/// Milliseconds as a float from a nanosecond count.
+pub fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+pub fn ScanStats.elapsed_ms(s: ScanStats) -> f64 {
+    ns_to_ms(s.elapsed_ns)
+}
+
+pub fn ScanStats.ports_per_sec(s: ScanStats) -> f64 {
+    if s.elapsed_ns == 0u64 {
+        0.0
+    } else {
+        s.tested.to_f64() * 1_000_000_000.0 / s.elapsed_ns.to_f64()
+    }
+}
+
+/// Inclusive list of ports `start_port..=end_port`. An inverted or empty range yields an empty
+/// list; both endpoints fit `u16`.
+pub fn port_range(start_port: u16, end_port: u16) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new<u16>()
+    if start_port > end_port {
+        return out
+    }
+    let n: u64 = end_port.to_u64() - start_port.to_u64() + 1u64
+    out.reserve(n)
+    let p: u64 = start_port.to_u64()
+    let last: u64 = end_port.to_u64()
+    while p <= last {
+        out.push(p.to_u16())
+        p += 1u64
+    }
+    out
+}
+
+/// Printable ASCII preview of raw bytes: `0x20..=0x7e` is copied, tab/CR/LF become spaces, and
+/// every other byte becomes `.`. The output is always valid UTF-8 and at most `bytes.len` long.
+pub fn printable_preview(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if b >= 32u8 && b <= 126u8 {
+            out.push_byte(b)
+        } else if b == 9u8 || b == 10u8 || b == 13u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(46u8)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Banner value stored in a `ScanHit`: `printable_preview` with surrounding whitespace trimmed.
+/// Bytes that were only whitespace produce an empty string.
+pub fn banner_preview(bytes: [u8]) -> str {
+    let shown: str = printable_preview(bytes)
+    shown.trim().clone()
+}
+
+pub fn format_hit(h: ScanHit) -> str {
+    let lat: str = std.text.fmt_f64_fixed(h.latency_ms, 3u64)
+    let endpoint: str = if h.ip.contains(":") {
+        "[${h.ip}]:${h.port}"
+    } else {
+        "${h.ip}:${h.port}"
+    }
+    let line: str = "OPEN $endpoint latency_ms=$lat"
+    if h.banner is .Some(b) {
+        if b.len() > 0u64 {
+            line.push(" banner=\"")
+            line.push(b)
+            line.push("\"")
+        }
+    }
+    line
+}
+
+pub fn format_summary(s: ScanStats) -> str {
+    let ms: str = std.text.fmt_f64_fixed(s.elapsed_ms(), 3u64)
+    let pps: str = std.text.fmt_f64_fixed(s.ports_per_sec(), 1u64)
+    "summary: scanned=${s.tested} open=${s.open} refused=${s.refused} timeout=${s.timed_out} error=${s.failed} elapsed_ms=$ms ports_per_sec=$pps"
+}
+
+/// `scan_tcp` without banner grabbing: scans every port in `ports` on `addr` and returns open
+/// ports sorted by port number. Fatal poller failures yield an empty list; use
+/// `scan_tcp_report` when the caller must observe `std.sys.IoError`.
+pub fn scan_tcp(
+    addr: std.sys.SocketAddr,
+    ports: Vec<u16>,
+    concurrency: u64,
+    timeout_ms: u64,
+) -> Vec<ScanHit> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let options: ScanOptions = ScanOptions {
+        concurrency,
+        timeout_ms,
+        banners: false,
+        banner_timeout_ms: DEFAULT_BANNER_TIMEOUT_MS,
+    }
+    try {
+        let report: ScanReport = scan_tcp_report(addr, ports, options)?
+        report.hits
+    } catch {
+        std.sys.IoError { .. } => Vec.new<ScanHit>(),
+    }
+}
+
+/// Multi-host form of `scan_tcp`: `hosts` are bare IPv4 or IPv6 literals (no DNS lookup), scanned
+/// in input order. Hits are grouped by host order and sorted by port within each host. Invalid
+/// literals and poller failures yield an empty list; use `scan_hosts_report` to observe errors.
+pub fn scan_hosts(
+    hosts: Vec<str>,
+    ports: Vec<u16>,
+    concurrency: u64,
+    timeout_ms: u64,
+) -> Vec<ScanHit> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let options: ScanOptions = ScanOptions {
+        concurrency,
+        timeout_ms,
+        banners: false,
+        banner_timeout_ms: DEFAULT_BANNER_TIMEOUT_MS,
+    }
+    try {
+        let report: ScanReport = scan_hosts_report(hosts, ports, options)?
+        report.hits
+    } catch {
+        std.Malformed { .. } => Vec.new<ScanHit>(),
+        std.sys.IoError { .. } => Vec.new<ScanHit>(),
+    }
+}
+
+/// Multi-host scan preserving options (including banners). Hosts are parsed as bare IP literals
+/// and scanned one address at a time; hits are grouped in host order and sorted by port within
+/// each host. `elapsed_ns` covers the whole call.
+pub fn scan_hosts_report(
+    hosts: Vec<str>,
+    ports: Vec<u16>,
+    options: ScanOptions,
+) -> ScanReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let opts: ScanOptions = normalize_options(options)
+    let total_ports: u64 = ports.len()
+    let started_at: u64 = std.sys.Clock.now()
+    let hits: Vec<ScanHit> = Vec.new<ScanHit>()
+    let refused: u64 = 0u64
+    let timed_out: u64 = 0u64
+    let failed: u64 = 0u64
+    for h in 0..hosts.len() {
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(hosts[h], 0u16)?
+        let report: ScanReport = scan_tcp_report(addr, ports, opts)?
+        for i in 0..report.hits.len() {
+            let hit: ScanHit = ScanHit {
+                ip: report.hits[i].ip.clone(),
+                port: report.hits[i].port,
+                latency_ms: report.hits[i].latency_ms,
+                banner: match report.hits[i].banner {
+                    Option.Some(b) => Option.Some(b.clone()),
+                    Option.None => Option.None,
+                },
+            }
+            hits.push(hit)
+        }
+        refused += report.stats.refused
+        timed_out += report.stats.timed_out
+        failed += report.stats.failed
+    }
+    let elapsed_ns: u64 = std.sys.Clock.now() - started_at
+    let stats: ScanStats = ScanStats {
+        tested: hosts.len() * total_ports,
+        open: hits.len(),
+        refused,
+        timed_out,
+        failed,
+        elapsed_ns,
+    }
+    ScanReport { hits, stats }
+}
+
+priv const SLOT_FREE: u8 = 0u8
+priv const SLOT_CONNECTING: u8 = 1u8
+priv const SLOT_BANNER: u8 = 2u8
+
+priv struct Slot {
+    state: u8,
+    fd: i32,
+    gen: u32,
+    port: u16,
+    started_ns: u64,
+    deadline_ns: u64,
+    latency_ms: f64,
+    banner: std.bytes.Bytes,
+}
+
+priv fn new_slot() -> Slot {
+    Slot {
+        state: SLOT_FREE,
+        fd: -1i32,
+        gen: 0u32,
+        port: 0u16,
+        started_ns: 0u64,
+        deadline_ns: 0u64,
+        latency_ms: 0.0,
+        banner: std.bytes.Bytes.new(),
+    }
+}
+
+@derive(Copy)
+priv struct Counters {
+    refused: u64,
+    timed_out: u64,
+    failed: u64,
+}
+
+priv fn errno_code(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        std.sys.IoKind.Other { code } => code,
+        _ => 0i32,
+    }
+}
+
+priv fn err_is_refused(err: std.sys.IoError) -> bool {
+    errno_code(err) == std.os.ECONNREFUSED
+}
+
+priv fn err_is_timeout(err: std.sys.IoError) -> bool {
+    if err.kind is std.sys.IoKind.TimedOut {
+        true
+    } else {
+        errno_code(err) == std.os.ETIMEDOUT
+    }
+}
+
+priv fn err_is_fd_exhaustion(err: std.sys.IoError) -> bool {
+    let code: i32 = errno_code(err)
+    code == std.os.EMFILE || code == std.os.ENFILE
+}
+
+/// Classifies a failed connect/dial into the reported buckets: refused, timed out, or other.
+priv fn note_connect_error(mut counters: Counters, err: std.sys.IoError) {
+    if err_is_refused(err) {
+        counters.refused += 1u64
+    } else if err_is_timeout(err) {
+        counters.timed_out += 1u64
+    } else {
+        counters.failed += 1u64
+    }
+}
+
+/// Whether `addr` is an address on this host, where a TCP self-connect can occur: the kernel
+/// may pick source port `P` for a socket dialing `addr:P`, producing the 4-tuple
+/// `(local_ip:P, local_ip:P)` with no listener present. For IPv4, `local_addrs()` names the
+/// host's up interface addresses (and loopback/unspecified are always local). `Net.local_addrs`
+/// reports IPv4 only, so every IPv6 target is treated conservatively as possibly local.
+priv fn addr_is_local_target(addr: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    match addr.ip() {
+        .V4(v4) => {
+            let bits: u32 = v4.bits()
+            if bits == 0u32 || bits == 0x7f00_0001u32 {
+                return true
+            }
+            let locals_res: Result<Vec<std.sys.Ipv4Addr>, std.sys.IoError> = try std.sys.Net.local_addrs()
+            match move locals_res {
+                .Ok(locals) => {
+                    for i in 0..locals.len() {
+                        if locals[i] == v4 {
+                            return true
+                        }
+                    }
+                    false
+                },
+                .Err(_) => false,
+            }
+        },
+        .V6(_) => true,
+    }
+}
+
+/// A completed connect is a TCP self-connect when the target is local and the socket's own
+/// local port equals the port dialed: the kernel chose the destination port as the ephemeral
+/// source port, so the socket connected to itself rather than to a listener. Rejecting these
+/// removes the ~1-per-full-ephemeral-range false OPEN on localhost scans.
+priv fn success_is_self_connect(fd: std.os.Fd, port: u16, local_target: bool) -> bool needs { std.sys.Net } {
+    if !local_target || port == 0u16 {
+        return false
+    }
+    let local_port: u16 = std.sys.Net.local_port(fd) ?? 0u16
+    local_port == port
+}
+
+/// Closes an owned raw descriptor. `raw < 0` is a no-op.
+priv fn close_raw(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Registers `raw` under `token_raw` for `interest`, returning false when epoll/kqueue refuses it.
+priv fn register_token(
+    mut poller: std.sys.Poller,
+    raw: i32,
+    token_raw: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: token_raw }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Replaces token/interest for an already registered descriptor.
+priv fn modify_token(
+    mut poller: std.sys.Poller,
+    raw: i32,
+    token_raw: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: token_raw }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Deregisters (when registered), closes the slot's descriptor, clears its fields and returns the
+/// slot to the free list.
+priv fn release_slot(
+    mut poller: std.sys.Poller,
+    mut slots: Vec<Slot>,
+    mut free: Vec<u64>,
+    idx: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let raw: i32 = slots[idx].fd
+    if raw >= 0i32 {
+        // On Linux, closing an fd removes it from epoll's interest list in the kernel. Skipping
+        // the explicit EPOLL_CTL_DEL saves one syscall per closed port; generation-tagged tokens
+        // discard any event already copied into the current batch. Other pollers (kqueue,
+        // WSAPoll, mock/custom layers) still get an explicit deregister.
+        if !(std.os.linux() && poller.is_system()) {
+            std.sys.Poll.deregister(mut poller, raw) ?? ()
+        }
+        close_raw(raw)
+    }
+    slots[idx].fd = -1i32
+    slots[idx].state = SLOT_FREE
+    slots[idx].port = 0u16
+    slots[idx].started_ns = 0u64
+    slots[idx].deadline_ns = 0u64
+    slots[idx].latency_ms = 0.0
+    slots[idx].banner.clear()
+    free.push(idx)
+}
+
+/// Closes every descriptor still held by a slot. Used on unwind so no fd leaks on `IoError`.
+priv fn close_open_slots(mut slots: Vec<Slot>) needs { std.sys.Net } {
+    for i in 0..slots.len() {
+        let raw: i32 = slots[i].fd
+        if raw >= 0i32 {
+            slots[i].fd = -1i32
+            close_raw(raw)
+        }
+    }
+}
+
+/// Pushes the hit for a slot whose connection succeeded and whose banner phase is over (data,
+/// EOF, error or banner timeout).
+priv fn push_banner_hit(mut hits: Vec<ScanHit>, ip: str, slots: Vec<Slot>, idx: u64) {
+    let raw_preview: [u8] = slots[idx].banner.view_of()
+    let banner_opt: Option<str> = if raw_preview.len > 0u64 {
+        let preview: str = banner_preview(raw_preview)
+        if preview.len() > 0u64 {
+            Option.Some(preview)
+        } else {
+            Option.None
+        }
+    } else {
+        Option.None
+    }
+    let hit: ScanHit = ScanHit {
+        ip: ip.clone(),
+        port: slots[idx].port,
+        latency_ms: slots[idx].latency_ms,
+        banner: banner_opt,
+    }
+    hits.push(hit)
+}
+
+/// Closes any connecting or banner-waiting slot whose deadline has passed. A timed-out connect
+/// counts in `timed_out`; a banner wait that times out still produces its open-port hit (without
+/// a banner).
+priv fn expire_slots(
+    mut poller: std.sys.Poller,
+    mut slots: Vec<Slot>,
+    mut free: Vec<u64>,
+    mut hits: Vec<ScanHit>,
+    ip: str,
+    now: u64,
+    mut counters: Counters,
+) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..slots.len() {
+        let state: u8 = slots[i].state
+        if state != SLOT_FREE && now >= slots[i].deadline_ns {
+            if state == SLOT_BANNER {
+                push_banner_hit(mut hits, ip, slots, i)
+            } else {
+                counters.timed_out += 1u64
+            }
+            release_slot(mut poller, mut slots, mut free, i)
+        }
+    }
+}
+
+/// Smallest positive wait until the next slot deadline, saturating at zero when one is already due.
+priv fn wait_until_next_deadline(slots: Vec<Slot>, now: u64) -> u64 {
+    let nearest: u64 = 0u64
+    let found: bool = false
+    for i in 0..slots.len() {
+        if slots[i].state != SLOT_FREE {
+            let d: u64 = slots[i].deadline_ns
+            if !found || d < nearest {
+                nearest = d
+                found = true
+            }
+        }
+    }
+    if found && nearest > now {
+        nearest - now
+    } else {
+        0u64
+    }
+}
+
+/// Starts non-blocking connects until the free-slot list is empty, all ports have been launched,
+/// or the kernel reports `EMFILE`/`ENFILE`. Returns true when launching paused for fd exhaustion;
+/// the unlaunched port is retried after live sockets have been reaped.
+priv fn launch_ready(
+    mut poller: std.sys.Poller,
+    mut slots: Vec<Slot>,
+    mut free: Vec<u64>,
+    mut hits: Vec<ScanHit>,
+    addr: std.sys.SocketAddr,
+    ports: Vec<u16>,
+    ip: str,
+    mut next_idx: u64,
+    total: u64,
+    options: ScanOptions,
+    timeout_ns: u64,
+    banner_timeout_ns: u64,
+    local_target: bool,
+    mut counters: Counters,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let pause: bool = false
+    while !pause && next_idx < total && free.len() > 0u64 {
+        let slot_idx: u64 = free.pop() ?? 0u64
+        let port: u16 = ports[next_idx]
+        let gen: u32 = slots[slot_idx].gen + 1u32
+        let token_raw: u64 = (gen.to_u64() << 32u64) | slot_idx
+        let t0: u64 = std.sys.Clock.now()
+        let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect_start(addr.with_port(port))?)
+        } catch {
+            err => .Err(err),
+        }
+        match move started {
+            .Err(err) => {
+                free.push(slot_idx)
+                if err_is_fd_exhaustion(err) {
+                    pause = true
+                } else {
+                    note_connect_error(mut counters, err)
+                    next_idx += 1u64
+                }
+            },
+            .Ok(begin) => {
+                let (fd, connected): (std.os.Fd, bool) = match move begin {
+                    .Connected { fd } => (move fd, true),
+                    .InProgress { fd } => (move fd, false),
+                }
+                slots[slot_idx].gen = gen
+                if connected {
+                    let t1: u64 = std.sys.Clock.now()
+                    let latency_ms: f64 = ns_to_ms(t1 - t0)
+                    let self_connect: bool = success_is_self_connect(fd, port, local_target)
+                    let raw: i32 = std.os.into_raw(move fd)
+                    if self_connect {
+                        free.push(slot_idx)
+                        close_raw(raw)
+                        counters.failed += 1u64
+                    } else if options.banners {
+                        let interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+                        if register_token(mut poller, raw, token_raw, interest) {
+                            slots[slot_idx].state = SLOT_BANNER
+                            slots[slot_idx].fd = raw
+                            slots[slot_idx].port = port
+                            slots[slot_idx].started_ns = t0
+                            slots[slot_idx].deadline_ns = t1 + banner_timeout_ns
+                            slots[slot_idx].latency_ms = latency_ms
+                            slots[slot_idx].banner.clear()
+                        } else {
+                            free.push(slot_idx)
+                            close_raw(raw)
+                            let hit: ScanHit = ScanHit { ip: ip.clone(), port, latency_ms, banner: Option.None }
+                            hits.push(hit)
+                        }
+                    } else {
+                        free.push(slot_idx)
+                        close_raw(raw)
+                        let hit: ScanHit = ScanHit { ip: ip.clone(), port, latency_ms, banner: Option.None }
+                        hits.push(hit)
+                    }
+                } else {
+                    let raw: i32 = std.os.into_raw(move fd)
+                    let interest: std.sys.Interest = std.sys.Interest.of(.Writable)
+                    if register_token(mut poller, raw, token_raw, interest) {
+                        slots[slot_idx].state = SLOT_CONNECTING
+                        slots[slot_idx].fd = raw
+                        slots[slot_idx].port = port
+                        slots[slot_idx].started_ns = t0
+                        slots[slot_idx].deadline_ns = t0 + timeout_ns
+                        slots[slot_idx].latency_ms = 0.0
+                        slots[slot_idx].banner.clear()
+                    } else {
+                        free.push(slot_idx)
+                        close_raw(raw)
+                        counters.failed += 1u64
+                    }
+                }
+                next_idx += 1u64
+            },
+        }
+    }
+    pause
+}
+
+/// Handles a ready event for a `SLOT_CONNECTING` socket: `connect_finish` reads `SO_ERROR` and
+/// either records the hit (closing immediately, or switching the registration to readable for
+/// banners) or classifies the refusal/failure and closes the fd.
+priv fn handle_connect_event(
+    mut poller: std.sys.Poller,
+    mut slots: Vec<Slot>,
+    mut free: Vec<u64>,
+    mut hits: Vec<ScanHit>,
+    idx: u64,
+    ip: str,
+    options: ScanOptions,
+    mut counters: Counters,
+    banner_timeout_ns: u64,
+    local_target: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let raw: i32 = slots[idx].fd
+    let token_raw: u64 = (slots[idx].gen.to_u64() << 32u64) | idx
+    let port: u16 = slots[idx].port
+    let started_ns: u64 = slots[idx].started_ns
+
+    // Borrow the raw descriptor as an owned Fd just for the finish call, then hand the raw
+    // descriptor back so slot helpers remain the single owner of close/deregister.
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let finish: Result<(), std.sys.IoError> = try {
+        std.sys.Net.connect_finish(fd)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    let self_connect: bool = match finish {
+        .Ok(_) => success_is_self_connect(fd, port, local_target),
+        .Err(_) => false,
+    }
+    let _raw_again: i32 = std.os.into_raw(move fd)
+    match move finish {
+        .Ok(_) => {
+            if self_connect {
+                counters.failed += 1u64
+                release_slot(mut poller, mut slots, mut free, idx)
+                return
+            }
+            let latency_ms: f64 = ns_to_ms(now - started_ns)
+            if options.banners {
+                let readable: std.sys.Interest = std.sys.Interest.of(.Readable)
+                if modify_token(mut poller, raw, token_raw, readable) {
+                    slots[idx].state = SLOT_BANNER
+                    slots[idx].deadline_ns = now + banner_timeout_ns
+                    slots[idx].latency_ms = latency_ms
+                    slots[idx].banner.clear()
+                } else {
+                    let hit: ScanHit = ScanHit { ip: ip.clone(), port, latency_ms, banner: Option.None }
+                    hits.push(hit)
+                    release_slot(mut poller, mut slots, mut free, idx)
+                }
+            } else {
+                let hit: ScanHit = ScanHit { ip: ip.clone(), port, latency_ms, banner: Option.None }
+                hits.push(hit)
+                release_slot(mut poller, mut slots, mut free, idx)
+            }
+        },
+        .Err(err) => {
+            note_connect_error(mut counters, err)
+            release_slot(mut poller, mut slots, mut free, idx)
+        },
+    }
+}
+
+/// Handles a ready event for a `SLOT_BANNER` socket with one non-blocking `recv_upto` (up to 256
+/// bytes total). The first readable chunk, EOF, error, or a hangup while no data is available ends
+/// the banner phase and records the open-port hit.
+priv fn handle_banner_event(
+    mut poller: std.sys.Poller,
+    mut slots: Vec<Slot>,
+    mut free: Vec<u64>,
+    mut hits: Vec<ScanHit>,
+    idx: u64,
+    ip: str,
+    event_hangup: bool,
+    event_error: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    let raw: i32 = slots[idx].fd
+    let spare: u64 = BANNER_MAX_BYTES - slots[idx].banner.len()
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let got: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(fd, mut slots[idx].banner, spare)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _raw_again: i32 = std.os.into_raw(move fd)
+    let done: bool = match move got {
+        .Ok(_) => true,
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.WouldBlock {
+                event_hangup || event_error
+            } else {
+                true
+            }
+        },
+    }
+    if done {
+        push_banner_hit(mut hits, ip, slots, idx)
+        release_slot(mut poller, mut slots, mut free, idx)
+    }
+}
+
+/// Processes one poll batch. Tokens carry `(generation << 32) | slot_index`, so a stale event for
+/// a slot that was released and reused within the same or a later batch is ignored.
+priv fn process_events(
+    mut poller: std.sys.Poller,
+    mut slots: Vec<Slot>,
+    mut free: Vec<u64>,
+    mut hits: Vec<ScanHit>,
+    events: Vec<std.sys.PollEvent>,
+    ip: str,
+    options: ScanOptions,
+    mut counters: Counters,
+    timeout_ns: u64,
+    banner_timeout_ns: u64,
+    local_target: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for ei in 0..events.len() {
+        let ev: std.sys.PollEvent = events[ei]
+        let token_raw: u64 = ev.token.raw
+        let idx: u64 = token_raw & 0xFFFF_FFFFu64
+        let gen: u64 = token_raw >> 32u64
+        if idx >= slots.len() {
+            continue
+        }
+        let state: u8 = slots[idx].state
+        if state == SLOT_FREE || slots[idx].gen.to_u64() != gen {
+            continue
+        }
+        let now: u64 = std.sys.Clock.now()
+        if state == SLOT_CONNECTING {
+            handle_connect_event(
+                mut poller,
+                mut slots,
+                mut free,
+                mut hits,
+                idx,
+                ip,
+                options,
+                mut counters,
+                banner_timeout_ns,
+                local_target,
+                now,
+            )
+        } else if state == SLOT_BANNER {
+            handle_banner_event(
+                mut poller,
+                mut slots,
+                mut free,
+                mut hits,
+                idx,
+                ip,
+                ev.hangup,
+                ev.error,
+            )
+        }
+    }
+}
+
+/// Scans every port in `ports` on `addr` with one epoll/kqueue poller and up to
+/// `options.concurrency` live sockets (clamped to `[1, MAX_CONCURRENCY]`). Open ports are returned
+/// sorted by port number. Per-port connect refusals, timeouts and errors are counted in the
+/// report rather than raised; `fails` is reserved for poller/OS setup errors.
+pub fn scan_tcp_report(
+    addr: std.sys.SocketAddr,
+    ports: Vec<u16>,
+    options: ScanOptions,
+) -> ScanReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let opts: ScanOptions = normalize_options(options)
+    let total: u64 = ports.len()
+    let started_at: u64 = std.sys.Clock.now()
+    let hits: Vec<ScanHit> = Vec.new<ScanHit>()
+    if total == 0u64 {
+        let stats: ScanStats = ScanStats {
+            tested: 0u64,
+            open: 0u64,
+            refused: 0u64,
+            timed_out: 0u64,
+            failed: 0u64,
+            elapsed_ns: std.sys.Clock.now() - started_at,
+        }
+        return ScanReport { hits, stats }
+    }
+
+    let ip: str = addr.ip().text()
+    let local_target: bool = addr_is_local_target(addr)
+    let timeout_ns: u64 = opts.timeout_ms * 1_000_000u64
+    let banner_timeout_ns: u64 = opts.banner_timeout_ms * 1_000_000u64
+    let slot_count: u64 = if opts.concurrency < total { opts.concurrency } else { total }
+
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+
+    let slots: Vec<Slot> = Vec.with_capacity(slot_count)
+    for _ in 0..slot_count {
+        slots.push(new_slot())
+    }
+    defer close_open_slots(mut slots)
+
+    let free: Vec<u64> = Vec.with_capacity(slot_count)
+    for i in 0..slot_count {
+        free.push(i)
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1024u64)
+    let counters: Counters = Counters { refused: 0u64, timed_out: 0u64, failed: 0u64 }
+    let next_idx: u64 = 0u64
+
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        expire_slots(mut poller, mut slots, mut free, mut hits, ip, now, mut counters)
+        let _paused: bool = launch_ready(
+            mut poller,
+            mut slots,
+            mut free,
+            mut hits,
+            addr,
+            ports,
+            ip,
+            mut next_idx,
+            total,
+            opts,
+            timeout_ns,
+            banner_timeout_ns,
+            local_target,
+            mut counters,
+        )
+        let occupied: u64 = slot_count - free.len()
+        if next_idx >= total && occupied == 0u64 {
+            break
+        }
+        if occupied == 0u64 {
+            // Only reachable while fd exhaustion paused launches with nothing in flight to reap.
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            continue
+        }
+        let now2: u64 = std.sys.Clock.now()
+        let wait_ns: u64 = wait_until_next_deadline(slots, now2)
+        let _ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        process_events(
+            mut poller,
+            mut slots,
+            mut free,
+            mut hits,
+            events,
+            ip,
+            opts,
+            mut counters,
+            timeout_ns,
+            banner_timeout_ns,
+            local_target,
+        )
+    }
+
+    hits.sort_by(|a: ScanHit, b: ScanHit| -> std.Ordering { a.port.cmp(b.port) })
+    let elapsed_ns: u64 = std.sys.Clock.now() - started_at
+    let stats: ScanStats = ScanStats {
+        tested: total,
+        open: hits.len(),
+        refused: counters.refused,
+        timed_out: counters.timed_out,
+        failed: counters.failed,
+        elapsed_ns,
+    }
+    ScanReport { hits, stats }
+}

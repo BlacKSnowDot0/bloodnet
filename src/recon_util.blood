@@ -1,0 +1,265 @@
+namespace recon;
+
+/// Clip `s` to at most `max` bytes on a UTF-8 boundary and mark truncation.
+fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let b: u64 = s.floor_char_boundary(max)
+    let out: str = s[0..b].clone()
+    out.push("\n[truncated]")
+    out
+}
+
+/// First non-empty line of `s`, trimmed.
+fn first_line(s: str) -> str {
+    let t: str = s.trim()
+    let pos: Option<u64> = try { .Some(t.find("\n")?) } catch { std.NotFound { .. } => .None }
+    match pos {
+        .Some(i) => t[0..i].trim().clone(),
+        .None => t.clone(),
+    }
+}
+
+fn hex_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { .Some((b - 48u8).to_u64()) }
+    else if b >= 65u8 && b <= 70u8 { .Some((b - 55u8).to_u64()) }
+    else if b >= 97u8 && b <= 102u8 { .Some((b - 87u8).to_u64()) }
+    else { .None }
+}
+
+fn parse_hex_fixed(s: str, at: u64, n: u64) -> Option<u64> {
+    if at + n > s.len() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..n {
+        let d: u64 = match hex_val(s.byte(at + i)) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        acc = acc * 16u64 + d
+    }
+    .Some(acc)
+}
+
+fn parse_hex(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 16u64 { return .None }
+    parse_hex_fixed(s, 0u64, s.len())
+}
+
+fn parse_dec(s: str) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+/// Decode a `/proc/net/tcp` IPv4 local_address word (`0100007F` -> `127.0.0.1`).
+fn decode_proc_ipv4(hex: str) -> Option<str> {
+    let v: u64 = parse_hex_fixed(hex, 0u64, 8u64)?
+    let octets: [u8; 4] = [
+        (v & 255u64).to_u8(),
+        ((v >> 8u64) & 255u64).to_u8(),
+        ((v >> 16u64) & 255u64).to_u8(),
+        ((v >> 24u64) & 255u64).to_u8(),
+    ]
+    .Some(std.sys.Ipv4Addr.from_octets(octets).text())
+}
+
+/// Decode a `/proc/net/tcp6` local_address (four little-endian 32-bit words, 32 hex chars).
+fn decode_proc_ipv6(hex: str) -> Option<str> {
+    if hex.len() != 32u64 { return .None }
+    let octets: [u8; 16] = [0u8; 16]
+    for w in 0..4u64 {
+        let v: u64 = parse_hex_fixed(hex, w * 8u64, 8u64)?
+        for j in 0..4u64 {
+            octets[w * 4u64 + j] = ((v >> (j * 8u64)) & 255u64).to_u8()
+        }
+    }
+    .Some(std.sys.Ipv6Addr.from_octets(octets).text())
+}
+
+/// `mode` permission bits as conventional four-digit octal (`0644`, `1777`).
+fn mode_octal(mode: u16) -> str {
+    let perms: u64 = (mode & 4095u16).to_u64()
+    let out: str = ""
+    std.text.push_u64(mut out, (perms >> 9u64) & 7u64)
+    std.text.push_u64(mut out, (perms >> 6u64) & 7u64)
+    std.text.push_u64(mut out, (perms >> 3u64) & 7u64)
+    std.text.push_u64(mut out, perms & 7u64)
+    out
+}
+
+/// Case-insensitive secret-like environment variable name filter.
+fn env_is_secret_name(name: str) -> bool {
+    let low: str = std.text.ascii_lower_str(name)
+    low.contains("key") || low.contains("token") || low.contains("secret") || low.contains("pass")
+        || low.contains("api") || low.contains("auth") || low.contains("aws") || low.contains("credential")
+}
+
+/// Returns `(prefix4, redacted)` for a secret value: at most the first four characters,
+/// never the full value (`len <= 4` is fully masked).
+fn mask_value(v: str) -> (str, str) {
+    if v.len() <= 4u64 { return ("", "****") }
+    let b: u64 = v.floor_char_boundary(4u64)
+    let prefix: str = v[0..b].clone()
+    let redacted: str = prefix.clone()
+    redacted.push("…")
+    (prefix, redacted)
+}
+
+/// Whether `shell` is an interactive/login-capable shell (not nologin/false/sync).
+fn is_login_shell(shell: str) -> bool {
+    let s: str = shell.trim()
+    if s.len() == 0u64 { return false }
+    s.ends_with("sh") || s.ends_with("fish")
+}
+
+fn count_lines(text: str) -> u64 {
+    let n: u64 = 0u64
+    for line in text.lines() {
+        if line.trim().len() > 0u64 { n = n + 1u64 }
+    }
+    n
+}
+
+/// Parse `/etc/passwd` text into `(login_users, total_entries)`.
+fn parse_passwd_text(text: str) -> (Vec<PasswdUser>, u64) {
+    let users: Vec<PasswdUser> = Vec.new()
+    let total: u64 = 0u64
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.len() == 0u64 || t.starts_with("#") { continue }
+        let fields: Vec<str> = t.split(":")
+        if fields.len() < 7u64 { continue }
+        total = total + 1u64
+        let shell: str = fields[6].trim().clone()
+        if is_login_shell(shell) {
+            users.push(PasswdUser {
+                user: fields[0].trim().clone(),
+                uid: parse_dec(fields[2]),
+                gid: parse_dec(fields[3]),
+                home: fields[5].trim().clone(),
+                shell,
+            })
+        }
+    }
+    (users, total)
+}
+
+/// Linux capability name for bit `bit` (`0..=40`), or `""` when unknown.
+fn cap_name(bit: u64) -> str {
+    match bit {
+        0u64 => "CAP_CHOWN",
+        1u64 => "CAP_DAC_OVERRIDE",
+        2u64 => "CAP_DAC_READ_SEARCH",
+        3u64 => "CAP_FOWNER",
+        4u64 => "CAP_FSETID",
+        5u64 => "CAP_KILL",
+        6u64 => "CAP_SETGID",
+        7u64 => "CAP_SETUID",
+        8u64 => "CAP_SETPCAP",
+        9u64 => "CAP_LINUX_IMMUTABLE",
+        10u64 => "CAP_NET_BIND_SERVICE",
+        11u64 => "CAP_NET_BROADCAST",
+        12u64 => "CAP_NET_ADMIN",
+        13u64 => "CAP_NET_RAW",
+        14u64 => "CAP_IPC_LOCK",
+        15u64 => "CAP_IPC_OWNER",
+        16u64 => "CAP_SYS_MODULE",
+        17u64 => "CAP_SYS_RAWIO",
+        18u64 => "CAP_SYS_CHROOT",
+        19u64 => "CAP_SYS_PTRACE",
+        20u64 => "CAP_SYS_PACCT",
+        21u64 => "CAP_SYS_ADMIN",
+        22u64 => "CAP_SYS_BOOT",
+        23u64 => "CAP_SYS_NICE",
+        24u64 => "CAP_SYS_RESOURCE",
+        25u64 => "CAP_SYS_TIME",
+        26u64 => "CAP_SYS_TTY_CONFIG",
+        27u64 => "CAP_MKNOD",
+        28u64 => "CAP_LEASE",
+        29u64 => "CAP_AUDIT_WRITE",
+        30u64 => "CAP_AUDIT_CONTROL",
+        31u64 => "CAP_SETFCAP",
+        32u64 => "CAP_MAC_OVERRIDE",
+        33u64 => "CAP_MAC_ADMIN",
+        34u64 => "CAP_SYSLOG",
+        35u64 => "CAP_WAKE_ALARM",
+        36u64 => "CAP_BLOCK_SUSPEND",
+        37u64 => "CAP_AUDIT_READ",
+        38u64 => "CAP_PERFMON",
+        39u64 => "CAP_BPF",
+        40u64 => "CAP_CHECKPOINT_RESTORE",
+        _ => "",
+    }
+}
+
+fn decode_caps(bits: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for bit in 0..64u64 {
+        if ((bits >> bit) & 1u64) == 1u64 {
+            let nm: str = cap_name(bit)
+            if nm.len() > 0u64 {
+                out.push(nm.clone())
+            } else {
+                out.push("CAP_${bit}")
+            }
+        }
+    }
+    out
+}
+
+/// Run an argv directly (no shell) with a wall-clock budget in nanoseconds.
+fn run_cmd(args: Vec<str>, timeout_ns: u64) -> CmdResult needs { std.sys.Process } {
+    if args.len() == 0u64 {
+        return CmdResult { ok: false, status: "no_args", stdout: "", stderr: "empty argv" }
+    }
+    let cmd = std.sys.command(args[0].clone())
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i].clone()) }
+    if timeout_ns > 0u64 { std.sys.timeout(mut cmd, timeout_ns) }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        CmdResult { ok: true, status: "${out.status}", stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+    } catch {
+        std.sys.Nonzero { output } => CmdResult {
+            ok: false,
+            status: "${output.status}",
+            stdout: output.stdout.clone(),
+            stderr: output.stderr.clone(),
+        },
+        std.sys.IoError { kind, path } => CmdResult {
+            ok: false,
+            status: "spawn_error",
+            stdout: "",
+            stderr: "spawn failed: $path: $kind",
+        },
+    }
+}
+
+fn run_shell(script: str, timeout_ns: u64) -> CmdResult needs { std.sys.Process } {
+    run_cmd(["/bin/sh", "-c", script.clone()], timeout_ns)
+}
+
+fn os_pretty_name(text: str) -> str {
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.starts_with("PRETTY_NAME=") {
+            let v: str = t[12..].trim()
+            return v.replace("\"", "").trim().clone()
+        }
+    }
+    ""
+}
+
+fn target_os_name() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+}
+
+/// Value after a `Key:` prefix line's colon, or `""`.
+fn field_after_colon(line: str) -> str {
+    let tokens: Vec<str> = std.text.split_whitespace(line)
+    if tokens.len() >= 2u64 { tokens[1].clone() } else { "" }
+}

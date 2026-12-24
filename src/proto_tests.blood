@@ -1,0 +1,40 @@
+namespace botnet;
+
+test "hello, task and result round-trip through tagged JSON lines" {
+    let hello = Message.Hello { id: "web-01", host: "box", os: "linux", arch: "x86_64", pid: 4242u64 }
+    assert encode_line(hello) == "{\"kind\":\"hello\",\"id\":\"web-01\",\"host\":\"box\",\"os\":\"linux\",\"arch\":\"x86_64\",\"pid\":4242}\n"
+    let back: Message = std.json.decode<Message>(encode_line(hello).trim())?
+    assert back == hello
+
+    let task = Message.Task { id: 7u64, op: "exec", arg: "uname -a", data: "" }
+    assert encode_line(task) == "{\"kind\":\"task\",\"id\":7,\"op\":\"exec\",\"arg\":\"uname -a\",\"data\":\"\"}\n"
+    let tback: Message = std.json.decode<Message>(encode_line(task).trim())?
+    assert tback == task
+
+    let res = Message.Result { id: 7u64, ok: true, output: "Linux box\n", data: "6869" }
+    assert encode_line(res) == "{\"kind\":\"result\",\"id\":7,\"ok\":true,\"output\":\"Linux box\\n\",\"data\":\"6869\"}\n"
+    let rback: Message = std.json.decode<Message>(encode_line(res).trim())?
+    assert rback == res
+}
+
+test "hex data survives binary payloads" {
+    let raw: Vec<u8> = std.bytes.of_str("bloodnet\n")
+    raw.push(0u8)
+    raw.push(255u8)
+    let hex = to_hex(raw)
+    assert hex == "626c6f6f646e65740a00ff"
+    let back = from_hex(hex)?
+    assert back.len() == raw.len()
+    assert back == raw
+}
+
+test "operator command splitter" {
+    let (op, rest) = split_word("  exec web-01 id")
+    assert op == "exec" && rest == "web-01 id"
+    let (op2, rest2) = split_word("exec web-01 id")
+    assert op2 == "exec" && rest2 == "web-01 id"
+    let (op3, rest3) = split_word("list")
+    assert op3 == "list" && rest3 == ""
+    let (id, cmd) = split_word(rest2)
+    assert id == "web-01" && cmd == "id"
+}

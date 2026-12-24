@@ -1,0 +1,264 @@
+/// secure: PSK-derived, authenticated, replay-resistant line transport for the botnet C2 channel.
+///
+/// Key schedule: BLAKE3 derive-key (RFC-style hardcoded contexts) turns a 32-byte pre-shared key
+/// and a per-session salt into two independent 32-byte directional keys (`c2s`, `s2c`). Each
+/// direction is an RFC 8439 ChaCha20-Poly1305 stream: nonce = 4 zero bytes || u64-be(counter),
+/// AAD = u64-be(counter). Counters start at 0 for each direction and must arrive in exact order;
+/// a frame whose counter is below the expected value is `Replay`, above it is `OutOfOrder`, and
+/// any ciphertext, tag, nonce, or counter modification fails authentication (`BadTag` /
+/// `NonceMismatch`). A failed decrypt never advances the receive counter.
+///
+/// Wire frame: `S1|<decimal counter>|<lowercase hex(nonce || ciphertext || tag)>`, one line,
+/// no newline inside; the stream layer appends `\n` after each frame.
+///
+/// Underlying primitives are std.crypto/std.hash, which in Blood 0.0.22 are marked early
+/// pre-alpha and unaudited. This package adds framing and state discipline, not new crypto.
+namespace secure;
+
+/// Directional key length in bytes (ChaCha20-Poly1305 key size).
+pub const KEY_LEN: u64 = 32u64
+/// AEAD nonce length in bytes (RFC 8439).
+pub const NONCE_LEN: u64 = 12u64
+/// AEAD authentication tag length in bytes.
+pub const TAG_LEN: u64 = 16u64
+/// Bytes a frame adds before hex encoding: 12-byte nonce + 16-byte tag.
+pub const OVERHEAD_LEN: u64 = 28u64
+/// Version marker at the front of every frame.
+pub const FRAME_TAG: str = "S1|"
+/// Default maximum plaintext line length: 64 MiB. Covers the botnet's largest message (an 8 MiB
+/// file hex-encoded into a Result/Task `data` field is ~16 MiB) with headroom.
+pub const MAX_PLAINTEXT_LEN: u64 = 67_108_864u64
+
+/// BLAKE3 derive-key context for the client/bot -> server direction. Hardcoded, application-unique.
+pub const CONTEXT_C2S: str = "bloodnet secure channel v1 c2s"
+/// BLAKE3 derive-key context for the server -> client/bot direction.
+pub const CONTEXT_S2C: str = "bloodnet secure channel v1 s2c"
+
+/// Explicit failure set for frame parsing, key-order enforcement, and AEAD verification.
+@derive(std.Eq, std.Show, Copy)
+pub enum CryptoError {
+    /// Frame is not `S1|<counter>|<hex>`: bad prefix, missing separator, non-digit or
+    /// non-canonical counter, counter overflow, odd-length hex, or invalid hex digits.
+    BadFormat,
+    /// Frame decoded to fewer than 28 bytes (nonce + tag) or carries no payload.
+    Truncated,
+    /// Plaintext (encrypt) or ciphertext (decrypt) exceeds the channel's plaintext limit.
+    TooLarge,
+    /// Counter is lower than the next expected receive counter (replay).
+    Replay,
+    /// Counter is higher than the next expected receive counter (lost, reordered, or forged).
+    OutOfOrder,
+    /// The frame's 12-byte nonce does not equal the deterministic nonce for its counter.
+    NonceMismatch,
+    /// ChaCha20-Poly1305 tag verification failed: wrong key/PSK is also reported here.
+    BadTag,
+    /// The 64-bit send counter has no values left (counter == u64.MAX is never used).
+    CounterExhausted,
+}
+
+/// Derives the two directional keys from a 32-byte PSK and a per-session salt.
+///
+/// Returns `(c2s, s2c)`: the key used for bot/client -> server frames, then the key used for
+/// server -> bot/client frames. The salt may be any length (recommended: 64 bytes formed from a
+/// fresh 32-byte client nonce and a fresh 32-byte server nonce, or at least 32 fresh random
+/// bytes). Derivation is deterministic for equal inputs and independent per direction because the
+/// two BLAKE3 contexts differ. The temporary `psk || salt` buffer is wiped before returning.
+pub fn derive_keys(psk: [u8; 32], salt: [u8]) -> ([u8; 32], [u8; 32]) {
+    let material: Vec<u8> = Vec.with_capacity<u8>(KEY_LEN + salt.len())
+    material.push_bytes(psk)
+    material.push_bytes(salt)
+    let c2s: [u8; 32] = std.hash.blake3_derive_key(CONTEXT_C2S, material)
+    let s2c: [u8; 32] = std.hash.blake3_derive_key(CONTEXT_S2C, material)
+    std.crypto.Wipe.wipe_in_place(mut material)
+    (c2s, s2c)
+}
+
+/// The 12-byte AEAD nonce for `counter`: `00000000 || u64_be(counter)`.
+pub fn frame_nonce(counter: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0u8; 12]
+    std.bytes.store_u64_le_slice(mut nonce, 4u64, counter.swap_bytes())
+    nonce
+}
+
+/// The 8-byte AAD bound into each AEAD tag: `u64_be(counter)`.
+pub fn counter_aad(counter: u64) -> [u8; 8] {
+    let aad: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut aad, 0u64, counter.swap_bytes())
+    aad
+}
+
+/// One direction-pair channel state. Holds the two directional keys, the next outgoing counter,
+/// the next expected incoming counter, and the plaintext limit.
+pub struct SecureChannel {
+    priv send_key: [u8; 32],
+    priv recv_key: [u8; 32],
+    priv send_counter: u64,
+    priv recv_counter: u64,
+    priv max_plaintext: u64,
+}
+
+/// Creates a channel that encrypts with `send_key` and decrypts with `recv_key`. Both counters
+/// start at 0. The two keys must be different directional keys from `derive_keys`; giving both
+/// ends the same key pair in opposite order yields a bidirectional channel.
+pub fn SecureChannel.init(send_key: [u8; 32], recv_key: [u8; 32]) -> SecureChannel {
+    SecureChannel {
+        send_key,
+        recv_key,
+        send_counter: 0u64,
+        recv_counter: 0u64,
+        max_plaintext: MAX_PLAINTEXT_LEN,
+    }
+}
+
+/// Like `init`, with an explicit plaintext limit. Values above `std.crypto`'s ChaCha20-Poly1305
+/// maximum are clamped to that maximum.
+pub fn SecureChannel.init_with_limit(send_key: [u8; 32], recv_key: [u8; 32], max_plaintext: u64) -> SecureChannel {
+    let cap: u64 = std.crypto.CHACHA20_POLY1305_MAX_LEN
+    let limit: u64 = if max_plaintext > cap { cap } else { max_plaintext }
+    SecureChannel {
+        send_key,
+        recv_key,
+        send_counter: 0u64,
+        recv_counter: 0u64,
+        max_plaintext: limit,
+    }
+}
+
+/// Channel for the bot/client side: sends with `c2s`, receives with `s2c`.
+pub fn SecureChannel.client(c2s: [u8; 32], s2c: [u8; 32]) -> SecureChannel {
+    SecureChannel.init(c2s, s2c)
+}
+
+/// Channel for the C2/server side: sends with `s2c`, receives with `c2s`.
+pub fn SecureChannel.server(c2s: [u8; 32], s2c: [u8; 32]) -> SecureChannel {
+    SecureChannel.init(s2c, c2s)
+}
+
+/// Next outgoing counter (also the counter the next frame will carry).
+pub fn SecureChannel.send_counter(c: SecureChannel) -> u64 {
+    c.send_counter
+}
+
+/// Next expected incoming counter.
+pub fn SecureChannel.recv_counter(c: SecureChannel) -> u64 {
+    c.recv_counter
+}
+
+/// Zeroizes both keys and resets counters in place. The channel must not be used to encrypt
+/// again with the same direction key without re-deriving a fresh key, because nonce 0 would
+/// repeat.
+pub fn SecureChannel.wipe(mut c: SecureChannel) {
+    std.mem.volatile_zero(mut c.send_key)
+    std.mem.volatile_zero(mut c.recv_key)
+    c.send_counter = 0u64
+    c.recv_counter = 0u64
+}
+
+/// Encrypts one NDJSON line into one compact single-line frame and advances the send counter.
+///
+/// The returned frame contains no newline; on the wire write it followed by `\n`. Fails
+/// `.TooLarge` if `line` exceeds the channel's plaintext limit; fails `.CounterExhausted` only
+/// when the reserved final counter value is reached (never in practice).
+pub fn SecureChannel.encrypt_frame(mut c: SecureChannel, line: str) -> Result<str, CryptoError> {
+    let n: u64 = c.send_counter
+    if n == std.u64.MAX { return .Err(.CounterExhausted) }
+    let plain: [u8] = line
+    if plain.len > c.max_plaintext { return .Err(.TooLarge) }
+    let nonce: [u8; 12] = frame_nonce(n)
+    let aad: [u8; 8] = counter_aad(n)
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(NONCE_LEN + plain.len + TAG_LEN)
+    payload.push_bytes(nonce)
+    let sealed: bool = try {
+        std.crypto.chacha20_poly1305_seal(c.send_key, nonce, aad, plain, mut payload)?
+        true
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => false,
+    }
+    if !sealed { return .Err(.TooLarge) }
+    let frame: str = "S1|${n}|"
+    std.enc.push_hex(mut frame, payload.view_of(), payload.len())
+    c.send_counter = n + 1u64
+    .Ok(frame)
+}
+
+/// Parses and verifies one frame without touching the receive counter. On success returns the
+/// counter and the decoded `nonce || ciphertext || tag` payload.
+priv fn parse_frame(c: SecureChannel, frame: str) -> Result<(u64, Vec<u8>), CryptoError> {
+    let fb: [u8] = frame
+    let flen: u64 = fb.len
+    if flen < 4u64 { return .Err(.BadFormat) }
+    if fb[0] != 'S' || fb[1] != '1' || fb[2] != '|' { return .Err(.BadFormat) }
+    let n: u64 = 0u64
+    let at: u64 = 3u64
+    let digits: u64 = 0u64
+    let saw_sep: bool = false
+    while at < flen {
+        let b: u8 = fb[at]
+        if b == '|' {
+            saw_sep = true
+            at += 1u64
+            break
+        }
+        if b < '0' || b > '9' { return .Err(.BadFormat) }
+        if digits == 0u64 && b == '0' && at + 1u64 < flen && fb[at + 1u64] != '|' {
+            return .Err(.BadFormat)
+        }
+        let d: u64 = (b - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10u64 { return .Err(.BadFormat) }
+        n = n * 10u64 + d
+        digits += 1u64
+        at += 1u64
+    }
+    if !saw_sep || digits == 0u64 { return .Err(.BadFormat) }
+    let hex_start: u64 = at
+    let hex_len: u64 = flen - hex_start
+    if hex_len == 0u64 { return .Err(.Truncated) }
+    if (hex_len & 1u64) != 0u64 { return .Err(.BadFormat) }
+    let payload_len: u64 = hex_len >> 1u64
+    if payload_len > c.max_plaintext + OVERHEAD_LEN { return .Err(.TooLarge) }
+    if payload_len < OVERHEAD_LEN { return .Err(.Truncated) }
+    if n < c.recv_counter { return .Err(.Replay) }
+    if n > c.recv_counter { return .Err(.OutOfOrder) }
+    let hex: str = frame[hex_start..flen]
+    let payload: Vec<u8> = try {
+        std.enc.hex_decode_vec(hex)?
+    } catch {
+        std.Malformed { .. } => return .Err(.BadFormat),
+    }
+    .Ok((n, payload))
+}
+
+/// Decrypts and verifies one frame, returning the original line and advancing the receive
+/// counter only on success.
+///
+/// Checks run in a fixed order: syntax (`BadFormat` / `Truncated` / `TooLarge`), counter order
+/// (`Replay` for `n < expected`, `OutOfOrder` for `n > expected`), nonce/counter consistency
+/// (`NonceMismatch`), then ChaCha20-Poly1305 tag verification (`BadTag`). Any failure leaves the
+/// receive counter unchanged, so a forged or corrupted frame cannot desynchronize the stream.
+pub fn SecureChannel.decrypt_frame(mut c: SecureChannel, frame: str) -> Result<str, CryptoError> {
+    let (n, payload) = match parse_frame(c, frame) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    let pv: [u8] = payload.view_of()
+    let nonce: [u8; 12] = frame_nonce(n)
+    if !std.bytes.eq(pv[0..12], nonce) { return .Err(.NonceMismatch) }
+    let aad: [u8; 8] = counter_aad(n)
+    let sealed: [u8] = pv[NONCE_LEN..pv.len()]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pv.len() - OVERHEAD_LEN)
+    let opened: bool = try {
+        std.crypto.chacha20_poly1305_open(c.recv_key, nonce, aad, sealed, mut out)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag => false,
+        std.crypto.AeadOpenError.InputTooLong => false,
+    }
+    if !opened { return .Err(.BadTag) }
+    let text: str = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => return .Err(.BadFormat),
+    }
+    c.recv_counter = n + 1u64
+    .Ok(text)
+}

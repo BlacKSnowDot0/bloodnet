@@ -1,0 +1,98 @@
+/// Minimal two-nonce handshake line codecs for the botnet C2.
+///
+/// Flow (both lines are plaintext, one per line, terminated by `\n` on the wire):
+///   1. Bot connects and sends:  `H1|<64 lowercase hex chars: fresh 32-byte client nonce>`
+///   2. Server generates a fresh 32-byte server nonce, replies: `H2|<64 hex chars: server nonce>`
+///   3. Both compute salt = client_nonce || server_nonce and keys = derive_keys(psk, salt).
+///      Bot builds `client_channel(psk, client_nonce, server_nonce)`; server builds
+///      `server_channel(psk, client_nonce, server_nonce)`.
+///   4. Every subsequent line in both directions is a `SecureChannel` frame (`S1|...`).
+///
+/// Freshness: the client nonce is fresh per connection and the server nonce is fresh per
+/// connection, so the derived keys and counters (both starting at 0) are fresh even if one side's
+/// nonce is replayed by an attacker. Without the PSK an attacker cannot produce a single frame
+/// that authenticates under the session keys. The handshake itself carries no secrets; the first
+/// encrypted bot frame (the `Hello` message) authenticates the session.
+namespace secure;
+
+/// Prefix of the bot -> server nonce line.
+pub const HELLO_PREFIX: str = "H1|"
+/// Prefix of the server -> bot nonce line.
+pub const ACCEPT_PREFIX: str = "H2|"
+/// Handshake nonce length in bytes.
+pub const HANDSHAKE_NONCE_LEN: u64 = 32u64
+/// Exact character length of a handshake line without its trailing newline: 3 + 64.
+pub const HANDSHAKE_LINE_LEN: u64 = 67u64
+
+/// Encodes the bot's hello line (no trailing newline).
+pub fn encode_hello(client_nonce: [u8; 32]) -> str {
+    let out = "H1|"
+    std.enc.push_hex(mut out, client_nonce, 32u64)
+    out
+}
+
+/// Encodes the server's accept line (no trailing newline).
+pub fn encode_accept(server_nonce: [u8; 32]) -> str {
+    let out = "H2|"
+    std.enc.push_hex(mut out, server_nonce, 32u64)
+    out
+}
+
+priv fn parse_nonce_line(line: str, prefix: str) -> Result<[u8; 32], CryptoError> {
+    if line.len() != HANDSHAKE_LINE_LEN { return .Err(.BadFormat) }
+    if !line.starts_with(prefix) { return .Err(.BadFormat) }
+    let hex: str = line[3u64..HANDSHAKE_LINE_LEN]
+    let out: [u8; 32] = [0u8; 32]
+    let decoded: u64 = try {
+        std.enc.hex_decode(hex, mut out)?
+    } catch {
+        std.Malformed { .. } => return .Err(.BadFormat),
+    }
+    if decoded != 32u64 { return .Err(.BadFormat) }
+    .Ok(out)
+}
+
+/// Parses a bot hello line (`H1|<64 hex>`), returning the 32-byte client nonce.
+pub fn parse_hello(line: str) -> Result<[u8; 32], CryptoError> {
+    parse_nonce_line(line, HELLO_PREFIX)
+}
+
+/// Parses a server accept line (`H2|<64 hex>`), returning the 32-byte server nonce.
+pub fn parse_accept(line: str) -> Result<[u8; 32], CryptoError> {
+    parse_nonce_line(line, ACCEPT_PREFIX)
+}
+
+/// Session salt from the two nonces: `client_nonce || server_nonce` (64 bytes).
+pub fn session_salt(client_nonce: [u8; 32], server_nonce: [u8; 32]) -> [u8; 64] {
+    let salt: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 {
+        salt[i] = client_nonce[i]
+        salt[32u64 + i] = server_nonce[i]
+    }
+    salt
+}
+
+/// Draws a fresh 32-byte nonce from the operating system entropy service (`getentropy` via
+/// `std.sys.Random`). Use for both the bot's client nonce and the server's server nonce.
+pub fn random_nonce() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64)?
+    if raw.len() != 32u64 { fail std.os.Errno { code: std.os.EIO } }
+    let out: [u8; 32] = [0u8; 32]
+    let rv: [u8] = raw.view_of()
+    for i in 0..32u64 { out[i] = rv[i] }
+    out
+}
+
+/// Bot-side channel for the two-nonce handshake: sends with c2s, receives with s2c.
+pub fn client_channel(psk: [u8; 32], client_nonce: [u8; 32], server_nonce: [u8; 32]) -> SecureChannel {
+    let salt: [u8; 64] = session_salt(client_nonce, server_nonce)
+    let (c2s, s2c) = derive_keys(psk, salt)
+    SecureChannel.client(c2s, s2c)
+}
+
+/// Server-side channel for the two-nonce handshake: sends with s2c, receives with c2s.
+pub fn server_channel(psk: [u8; 32], client_nonce: [u8; 32], server_nonce: [u8; 32]) -> SecureChannel {
+    let salt: [u8; 64] = session_salt(client_nonce, server_nonce)
+    let (c2s, s2c) = derive_keys(psk, salt)
+    SecureChannel.server(c2s, s2c)
+}

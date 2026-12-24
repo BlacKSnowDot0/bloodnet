@@ -1,0 +1,1003 @@
+namespace recon;
+
+fn read_text_logged(path: str, label: str, mut errors: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            errors.push("$label: cannot read $path: $kind")
+            .None
+        },
+        std.Malformed { .. } => {
+            errors.push("$label: $path is not valid UTF-8")
+            .None
+        },
+    }
+}
+
+fn stat_mode_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(mode_octal(st.mode))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host / kernel / uptime
+// ---------------------------------------------------------------------------
+
+fn collect_host(mut errors: Vec<str>) -> HostInfo needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let hostname: str = try { std.sys.Env.hostname()? } catch {
+        std.sys.IoError { kind, .. } => {
+            errors.push("host.hostname: $kind")
+            ""
+        },
+    }
+
+    let uname_all = run_cmd(["uname", "-a"], 3_000_000_000u64)
+    let uname_srm = run_cmd(["uname", "-srm"], 3_000_000_000u64)
+    let os_name: str = target_os_name()
+    let kernel: str = ""
+    let arch: str = ""
+    let uname_text: str = ""
+    if uname_all.ok { uname_text = uname_all.stdout.trim().clone() }
+    if uname_srm.ok {
+        let w: Vec<str> = std.text.split_whitespace(uname_srm.stdout)
+        if w.len() >= 3u64 {
+            os_name = w[0].clone()
+            kernel = w[1].clone()
+            arch = w[2].clone()
+        }
+    } else {
+        errors.push("host.uname: ${uname_srm.stderr}")
+    }
+    if kernel.len() == 0u64 {
+        let rel: Option<str> = read_text_logged("/proc/sys/kernel/osrelease", "host.kernel_fallback", mut errors)
+        if rel is .Some(v) { kernel = v.trim().clone() }
+    }
+
+    let proc_version: str = ""
+    let pv: Option<str> = read_text_logged("/proc/version", "host.proc_version", mut errors)
+    if pv is .Some(v) { proc_version = v.trim().clone() }
+
+    let uptime_seconds: f64 = 0.0
+    let uptime_raw: str = ""
+    let up: Option<str> = read_text_logged("/proc/uptime", "host.uptime", mut errors)
+    if up is .Some(v) {
+        let parts: Vec<str> = std.text.split_whitespace(v)
+        if parts.len() > 0u64 {
+            uptime_raw = parts[0].clone()
+            uptime_seconds = try { std.num.parse_f64(parts[0])? } catch {
+                std.Malformed { .. } => 0.0
+            }
+        }
+    }
+
+    let os_pretty: str = ""
+    let osr: Option<str> = read_text_logged("/etc/os-release", "host.os_release", mut errors)
+    if osr is .Some(v) { os_pretty = os_pretty_name(v) }
+
+    HostInfo {
+        hostname,
+        os_name,
+        kernel,
+        arch,
+        uname: uname_text,
+        proc_version,
+        uptime_seconds,
+        uptime_raw,
+        os_release_pretty: os_pretty,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Current user / uid / groups / euid
+// ---------------------------------------------------------------------------
+
+fn parse_id_pair(text: str, marker: str) -> (u64, str) {
+    let pos: Option<u64> = try { .Some(text.find(marker)?) } catch { std.NotFound { .. } => .None }
+    if pos is .Some(p) {
+        let rest: str = text[p + marker.len()..].clone()
+        let lp: Option<u64> = try { .Some(rest.find("(")?) } catch { std.NotFound { .. } => .None }
+        if lp is .Some(i) {
+            let seg: str = rest[0..i].clone()
+            let num: u64 = parse_dec(seg)
+            let rp: Option<u64> = try { .Some(rest.find_from(")", i + 1u64)?) } catch { std.NotFound { .. } => .None }
+            if rp is .Some(j) { return (num, rest[i + 1u64..j].clone()) }
+            return (num, "")
+        }
+    }
+    (0u64, "")
+}
+
+fn parse_groups(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let pos: Option<u64> = try { .Some(text.find("groups=")?) } catch { std.NotFound { .. } => .None }
+    if pos is .Some(p) {
+        let rest: str = text[p + 7u64..].clone()
+        for item in rest.split(",") {
+            let it: str = item.trim()
+            let lp: Option<u64> = try { .Some(it.find("(")?) } catch { std.NotFound { .. } => .None }
+            if lp is .Some(i) {
+                let rp: Option<u64> = try { .Some(it.find(")")?) } catch { std.NotFound { .. } => .None }
+                if rp is .Some(j) { out.push(it[i + 1u64..j].clone()) } else { out.push(it.clone()) }
+            } else {
+                out.push(it.clone())
+            }
+        }
+    }
+    out
+}
+
+fn collect_identity(mut errors: Vec<str>) -> IdentityInfo needs { std.sys.Process, std.sys.Fs } {
+    let idc = run_cmd(["id"], 3_000_000_000u64)
+    let id_out: str = idc.stdout.trim().clone()
+    if !idc.ok { errors.push("identity.id: ${idc.stderr}") }
+    let (uid, user) = parse_id_pair(id_out, "uid=")
+    let (gid, _gname) = parse_id_pair(id_out, "gid=")
+    let groups: Vec<str> = parse_groups(id_out)
+
+    let euid: u64 = uid
+    let egid: u64 = gid
+    let st: Option<str> = read_text_logged("/proc/self/status", "identity.status", mut errors)
+    if st is .Some(text) {
+        for line in text.lines() {
+            let t: str = line.trim()
+            if t.starts_with("Uid:") {
+                let w: Vec<str> = std.text.split_whitespace(t)
+                if w.len() >= 3u64 { euid = parse_dec(w[2]) }
+            } else if t.starts_with("Gid:") {
+                let w: Vec<str> = std.text.split_whitespace(t)
+                if w.len() >= 3u64 { egid = parse_dec(w[2]) }
+            }
+        }
+    }
+
+    IdentityInfo {
+        id_output: id_out,
+        user,
+        uid,
+        gid,
+        groups,
+        euid,
+        egid,
+        is_root: euid == 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /etc/passwd login users
+// ---------------------------------------------------------------------------
+
+fn collect_passwd(mut errors: Vec<str>) -> (Vec<PasswdUser>, u64) needs { std.sys.Fs } {
+    let text: Option<str> = read_text_logged("/etc/passwd", "passwd", mut errors)
+    if text is .Some(v) { return parse_passwd_text(v) }
+    (Vec.new(), 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// sudo -n -l
+// ---------------------------------------------------------------------------
+
+fn collect_sudo(mut errors: Vec<str>) -> CmdResult needs { std.sys.Process } {
+    let out = run_cmd(["sudo", "-n", "-l"], 5_000_000_000u64)
+    if out.status == "spawn_error" {
+        errors.push("sudo: ${out.stderr}")
+    } else if !out.ok && out.stderr.contains("a terminal is required") {
+        errors.push("sudo: sudo -n -l needs a terminal; result captured as failed check")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Listening TCP sockets from /proc/net/tcp and /proc/net/tcp6
+// ---------------------------------------------------------------------------
+
+fn parse_proc_tcp(text: str, proto: str, mut out: Vec<TcpListener>) {
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.len() == 0u64 { continue }
+        let tok: Vec<str> = std.text.split_whitespace(t)
+        if tok.len() < 10u64 { continue }
+        if tok[0] == "sl" { continue }
+        let local: Vec<str> = tok[1].split(":")
+        if local.len() != 2u64 { continue }
+        let st_hex: str = tok[3].clone()
+        if st_hex != "0A" { continue }
+        let ip: Option<str> = if proto == "tcp6" { decode_proc_ipv6(local[0]) } else { decode_proc_ipv4(local[0]) }
+        let ip_text: str = match ip {
+            .Some(v) => v,
+            .None => local[0].clone(),
+        }
+        let port: u64 = parse_hex(local[1]) ?? 0u64
+        out.push(TcpListener {
+            proto: proto.clone(),
+            ip: ip_text,
+            port,
+            state: "LISTEN",
+            state_hex: st_hex,
+            uid: parse_dec(tok[7]),
+            inode: tok[9].clone(),
+        })
+    }
+}
+
+fn collect_tcp(mut errors: Vec<str>) -> (Vec<TcpListener>, str) needs { std.sys.Fs, std.sys.Process } {
+    let listeners: Vec<TcpListener> = Vec.new()
+    let tcp4: Option<str> = read_text_logged("/proc/net/tcp", "tcp.proc_tcp", mut errors)
+    let tcp6: Option<str> = read_text_logged("/proc/net/tcp6", "tcp.proc_tcp6", mut errors)
+    let ok4: bool = false
+    let ok6: bool = false
+    if tcp4 is .Some(v) {
+        parse_proc_tcp(v, "tcp", mut listeners)
+        ok4 = true
+    }
+    if tcp6 is .Some(v) {
+        parse_proc_tcp(v, "tcp6", mut listeners)
+        ok6 = true
+    }
+    let detail: str = if !ok4 && !ok6 {
+        let ss = run_cmd(["ss", "-ltn"], 3_000_000_000u64)
+        let d: str = "proc socket files unreadable; fallback "
+        if ss.ok {
+            d.push("ss -ltn (unparsed): ")
+            d.push(clip(ss.stdout.trim(), 2000u64))
+        } else {
+            d.push("ss unavailable: ${ss.stderr}")
+        }
+        d
+    } else {
+        let d: str = "decoded from /proc/net/tcp="
+        std.text.push_bool(mut d, ok4)
+        d.push(", /proc/net/tcp6=")
+        std.text.push_bool(mut d, ok6)
+        d.push(", listeners=")
+        std.text.push_u64(mut d, listeners.len())
+        d
+    }
+    (listeners, detail)
+}
+
+// ---------------------------------------------------------------------------
+// Interfaces, routes, ARP/neighbors (iproute2 with /proc fallbacks)
+// ---------------------------------------------------------------------------
+
+fn collect_network(mut errors: Vec<str>) -> NetInfo needs { std.sys.Process, std.sys.Fs } {
+    let interfaces: Vec<str> = Vec.new()
+    let interfaces_source: str = ""
+    let ip_addr = run_cmd(["ip", "-br", "addr"], 3_000_000_000u64)
+    if ip_addr.ok && ip_addr.stdout.trim().len() > 0u64 {
+        for line in ip_addr.stdout.lines() {
+            let t: str = line.trim()
+            if t.len() > 0u64 { interfaces.push(t.clone()) }
+        }
+        interfaces_source = "ip -br addr"
+    } else {
+        let dev: Option<str> = read_text_logged("/proc/net/dev", "network.proc_dev", mut errors)
+        if dev is .Some(text) {
+            for line in text.lines() {
+                let t: str = line.trim()
+                if t.len() == 0u64 || t.starts_with("Inter-") || t.starts_with("face") { continue }
+                let parts: Vec<str> = t.split(":")
+                if parts.len() >= 2u64 {
+                    let name: str = parts[0].trim().clone()
+                    interfaces.push(name)
+                }
+            }
+            interfaces_source = "/proc/net/dev"
+        }
+    }
+
+    let routes: Vec<str> = Vec.new()
+    let routes_source: str = ""
+    let ip_route = run_cmd(["ip", "route"], 3_000_000_000u64)
+    if ip_route.ok && ip_route.stdout.trim().len() > 0u64 {
+        for line in ip_route.stdout.lines() {
+            let t: str = line.trim()
+            if t.len() > 0u64 { routes.push(t.clone()) }
+        }
+        routes_source = "ip route"
+    } else {
+        let rt: Option<str> = read_text_logged("/proc/net/route", "network.proc_route", mut errors)
+        if rt is .Some(text) {
+            for line in text.lines() {
+                let t: str = line.trim()
+                if t.len() == 0u64 { continue }
+                let tok: Vec<str> = std.text.split_whitespace(t)
+                if tok.len() < 8u64 || tok[0] == "Iface" { continue }
+                let dest: str = match decode_proc_ipv4(tok[1]) { .Some(v) => v, .None => tok[1].clone() }
+                let gw: str = match decode_proc_ipv4(tok[2]) { .Some(v) => v, .None => tok[2].clone() }
+                let mask: str = match decode_proc_ipv4(tok[7]) { .Some(v) => v, .None => tok[7].clone() }
+                routes.push("${tok[0]} dest=$dest gw=$gw mask=$mask")
+            }
+            routes_source = "/proc/net/route"
+        }
+    }
+
+    let neighbors: Vec<str> = Vec.new()
+    let neighbors_source: str = ""
+    let ip_neigh = run_cmd(["ip", "neigh"], 3_000_000_000u64)
+    if ip_neigh.ok && ip_neigh.stdout.trim().len() > 0u64 {
+        for line in ip_neigh.stdout.lines() {
+            let t: str = line.trim()
+            if t.len() > 0u64 { neighbors.push(t.clone()) }
+        }
+        neighbors_source = "ip neigh"
+    } else {
+        let arp: Option<str> = read_text_logged("/proc/net/arp", "network.proc_arp", mut errors)
+        if arp is .Some(text) {
+            for line in text.lines() {
+                let t: str = line.trim()
+                if t.len() == 0u64 { continue }
+                let tok: Vec<str> = std.text.split_whitespace(t)
+                if tok.len() < 6u64 || tok[0] == "IP" { continue }
+                neighbors.push("${tok[0]} dev ${tok[5]} lladdr ${tok[3]} flags=${tok[2]}")
+            }
+            neighbors_source = "/proc/net/arp"
+        }
+    }
+
+    let detail: str = "interfaces="
+    detail.push(interfaces_source)
+    detail.push(" routes=")
+    detail.push(routes_source)
+    detail.push(" neighbors=")
+    detail.push(neighbors_source)
+
+    NetInfo {
+        interfaces,
+        interfaces_source,
+        routes,
+        routes_source,
+        neighbors,
+        neighbors_source,
+        detail,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment variables: secret-like names only, value redacted
+// ---------------------------------------------------------------------------
+
+fn collect_env() -> (u64, Vec<EnvSecret>) needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let total: u64 = vars.len()
+    let secrets: Vec<EnvSecret> = Vec.new()
+    for i in 0..vars.len() {
+        let name: str = vars[i].0.clone()
+        let value: str = vars[i].1.clone()
+        if env_is_secret_name(name) {
+            let (prefix, redacted) = mask_value(value)
+            secrets.push(EnvSecret {
+                name,
+                value_len: value.len(),
+                prefix4: prefix,
+                redacted,
+            })
+        }
+    }
+    (total, secrets)
+}
+
+// ---------------------------------------------------------------------------
+// SSH private key file names in $HOME/.ssh (names only, never contents)
+// ---------------------------------------------------------------------------
+
+fn key_meta(path: str, name: str) -> Option<SshKeyFile> needs { std.sys.Fs } {
+    if name.ends_with(".pub") || name == "authorized_keys" || name == "known_hosts"
+        || name == "known_hosts.old" || name == "config" {
+        return .None
+    }
+    let fallback: bool = name.starts_with("id_")
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let size: u64 = 0u64
+    let mode: str = ""
+    if st is .Some(s) {
+        if s.kind is std.sys.FileKind.Dir { return .None }
+        size = s.len
+        mode = mode_octal(s.mode)
+        if s.len > 131072u64 {
+            return if fallback {
+                .Some(SshKeyFile { name: name.clone(), size, mode })
+            } else {
+                .None
+            }
+        }
+    }
+    let body: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let is_key: bool = if body is .Some(text) {
+        text.contains("PRIVATE KEY-----")
+    } else {
+        fallback
+    }
+    if is_key {
+        .Some(SshKeyFile { name: name.clone(), size, mode })
+    } else {
+        .None
+    }
+}
+
+fn collect_ssh(mut errors: Vec<str>) -> (Vec<SshKeyFile>, str) needs { std.sys.Env, std.sys.Fs } {
+    let keys: Vec<SshKeyFile> = Vec.new()
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0u64 {
+        errors.push("ssh: HOME is not set")
+        return (keys, "HOME is not set")
+    }
+    let dir: str = "$home/.ssh"
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return (keys, "no .ssh directory at $dir")
+            }
+            errors.push("ssh.list: cannot list $dir: $kind")
+            return (keys, "cannot list $dir: $kind")
+        },
+    }
+    for e in entries {
+        let name: str = e.name.clone()
+        if name == "." || name == ".." { continue }
+        let path: str = "$dir/$name"
+        let meta: Option<SshKeyFile> = key_meta(path, name)
+        if meta is .Some(k) { keys.push(k) }
+    }
+    let detail: str = "found "
+    std.text.push_u64(mut detail, keys.len())
+    detail.push(" private key file(s) in $dir (names only)")
+    (keys, detail)
+}
+
+// ---------------------------------------------------------------------------
+// Cloud metadata probe (short connect timeout, bounded non-blocking read)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+enum RecvStep {
+    Data,
+    Done,
+    Idle,
+}
+
+fn bytes_text(b: std.bytes.Bytes) -> Option<str> {
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+fn recv_step(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> RecvStep needs { std.sys.Net } {
+    try {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 2048u64)?
+        if n == 0u64 { RecvStep.Done } else { RecvStep.Data }
+    } catch {
+        std.sys.IoError { .. } => RecvStep.Idle,
+    }
+}
+
+fn probe_one(name: str, host: str, port: u16, path: str, header: str, use_dns: bool)
+    -> MetadataProbe needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
+{
+    let timer = std.time.Timer.start()
+    let base = MetadataProbe {
+        name: name.clone(),
+        host: host.clone(),
+        port: port.to_u64(),
+        path: path.clone(),
+        resolved: "",
+        reachable: false,
+        status: "unreachable",
+        detail: "",
+        elapsed_ms: 0u64,
+    }
+
+    let resolved_text: str = ""
+    let addr: Option<std.sys.SocketAddr> = Option.None
+    if use_dns {
+        let ips: Vec<str> = try { std.sys.Dns.resolve(host)? } catch {
+            e => {
+                base.status = "dns_failed"
+                base.detail = "dns resolution failed: $e"
+                base.elapsed_ms = timer.elapsed_ms()
+                return base
+            },
+        }
+        if ips.len() == 0u64 {
+            base.status = "dns_empty"
+            base.detail = "resolver returned no addresses"
+            base.elapsed_ms = timer.elapsed_ms()
+            return base
+        }
+        resolved_text = std.text.join(ips, ",")
+        let first_ip: str = ips[0].clone()
+        addr = try { .Some(std.sys.SocketAddr.parse_ip(first_ip, port)?) } catch {
+            std.Malformed { .. } => {
+                base.status = "bad_addr"
+                base.detail = "resolver returned unparsable address: $first_ip"
+                base.elapsed_ms = timer.elapsed_ms()
+                return base
+            },
+        }
+    } else {
+        resolved_text = host.clone()
+        addr = try { .Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch {
+            std.Malformed { .. } => {
+                base.status = "bad_addr"
+                base.detail = "unparsable IP literal: $host"
+                base.elapsed_ms = timer.elapsed_ms()
+                return base
+            },
+        }
+    }
+    base.resolved = resolved_text
+
+    let dest: std.sys.SocketAddr = match addr {
+        .Some(a) => a,
+        .None => {
+            base.status = "bad_addr"
+            base.detail = "no address"
+            base.elapsed_ms = timer.elapsed_ms()
+            return base
+        },
+    }
+
+    let timeout = std.sys.poll_timespec(Option.Some(250_000_000u64))
+    let fd: std.os.Fd = try { std.sys.Net.connect(dest, timeout)? } catch {
+        e => {
+            base.status = "unreachable"
+            base.detail = "connect failed: $e"
+            base.elapsed_ms = timer.elapsed_ms()
+            return base
+        },
+    }
+    base.reachable = true
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req: str = "GET $path HTTP/1.0\r\nHost: $host\r\n"
+    if header.len() > 0u64 {
+        req.push(header)
+        req.push("\r\n")
+    }
+    req.push("User-Agent: recon/0.1\r\nConnection: close\r\n\r\n")
+    try {
+        std.sys.Net.send(fd, std.bytes.of_str(req))?
+    } catch {
+        e => {
+            base.status = "connected_send_failed"
+            base.detail = "connected, send failed: $e"
+            base.elapsed_ms = timer.elapsed_ms()
+            return base
+        },
+    }
+    let can_read: bool = true
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            can_read = false
+            base.detail = "connected, nonblocking setup failed: $kind"
+        },
+    }
+
+    let resp = std.bytes.Bytes.new()
+    let rd = std.time.Timer.start()
+    while can_read && rd.elapsed_ms() < 600u64 {
+        match recv_step(fd, mut resp) {
+            RecvStep.Data => {
+                if resp.len() >= 2048u64 { break }
+                if bytes_text(resp) is .Some(partial) {
+                    if partial.contains("\r\n\r\n") { break }
+                }
+            },
+            RecvStep.Done => break,
+            RecvStep.Idle => std.time.sleep(std.time.millis(10i64)),
+        }
+    }
+    let resp_text: str = bytes_text(resp) ?? ""
+    let line: str = first_line(resp_text)
+    base.status = "reachable"
+    if line.len() > 0u64 {
+        base.detail = clip(line, 240u64)
+    } else if base.detail.len() == 0u64 {
+        base.detail = "TCP connected; no HTTP response within 600ms"
+    }
+    base.elapsed_ms = timer.elapsed_ms()
+    base
+}
+
+fn collect_metadata() -> Vec<MetadataProbe> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let probes: Vec<MetadataProbe> = Vec.new()
+    probes.push(probe_one("aws_imds", "169.254.169.254", 80u16, "/latest/meta-data/", "", false))
+    probes.push(probe_one("aws_ecs_task_metadata", "169.254.170.2", 80u16, "/", "", false))
+    probes.push(probe_one(
+        "gcp_metadata",
+        "metadata.google.internal",
+        80u16,
+        "/computeMetadata/v1/instance/",
+        "Metadata-Flavor: Google",
+        true,
+    ))
+    probes
+}
+
+// ---------------------------------------------------------------------------
+// Docker socket presence and effective access
+// ---------------------------------------------------------------------------
+
+fn collect_docker(mut errors: Vec<str>) -> DockerSocket needs { std.sys.Fs, std.sys.Unix } {
+    let path: str = "/var/run/docker.sock"
+    let present: bool = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            errors.push("docker.exists: $kind")
+            false
+        },
+    }
+    let mode: str = stat_mode_opt(path) ?? ""
+    if !present {
+        return DockerSocket {
+            path: path.clone(),
+            present: false,
+            mode,
+            writable: false,
+            detail: "socket not present",
+        }
+    }
+    let writable: bool = false
+    let detail: str = ""
+    try {
+        let fd = std.sys.Unix.connect(path)?
+        std.sys.Fs.close_quiet(move fd)
+        writable = true
+        detail = "connected to unix socket (effective access ok; no API request sent)"
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            detail = "connect failed: $kind"
+        },
+    }
+    DockerSocket { path: path.clone(), present: true, mode, writable, detail }
+}
+
+// ---------------------------------------------------------------------------
+// Package count (dpkg-query, rpm fallback)
+// ---------------------------------------------------------------------------
+
+fn collect_packages(mut errors: Vec<str>) -> PackageInfo needs { std.sys.Process } {
+    let dpkg = run_cmd(["dpkg-query", "-W"], 15_000_000_000u64)
+    if dpkg.ok {
+        let n: u64 = count_lines(dpkg.stdout)
+        if n > 0u64 {
+            return PackageInfo { manager: "dpkg", count: n, ok: true, detail: "dpkg-query -W" }
+        }
+    }
+    let rpm = run_cmd(["rpm", "-qa"], 15_000_000_000u64)
+    if rpm.ok {
+        let n: u64 = count_lines(rpm.stdout)
+        if n > 0u64 {
+            return PackageInfo { manager: "rpm", count: n, ok: true, detail: "rpm -qa" }
+        }
+    }
+    let detail: str = "dpkg-query status=${dpkg.status} (${dpkg.stderr}); rpm status=${rpm.status} (${rpm.stderr})"
+    errors.push("packages: no package query succeeded")
+    PackageInfo { manager: "", count: 0u64, ok: false, detail }
+}
+
+// ---------------------------------------------------------------------------
+// Cron entries (crontab -l, /etc/crontab, cron.d, spool, periodic dirs)
+// ---------------------------------------------------------------------------
+
+fn list_dir_names(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    try {
+        let entries = std.sys.Fs.list(dir)?
+        let out: Vec<str> = Vec.new()
+        for e in entries { out.push(e.name.clone()) }
+        .Some(out)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn collect_cron(mut errors: Vec<str>) -> CronInfo needs { std.sys.Process, std.sys.Fs } {
+    let ct = run_cmd(["crontab", "-l"], 5_000_000_000u64)
+    let crontab_status: str = ct.status.clone()
+    if ct.status == "spawn_error" {
+        crontab_status = "unavailable"
+        errors.push("cron.crontab: crontab command unavailable")
+    }
+    let crontab_output: str = ""
+    if ct.ok {
+        crontab_output = clip(ct.stdout.trim(), 4096u64)
+    } else if ct.stderr.trim().len() > 0u64 {
+        crontab_output = clip(ct.stderr.trim(), 4096u64)
+    } else if ct.stdout.trim().len() > 0u64 {
+        crontab_output = clip(ct.stdout.trim(), 4096u64)
+    }
+
+    let etc_present: bool = false
+    let etc_text: str = ""
+    let etc_opt: Option<str> = try { .Some(std.sys.Fs.read_text("/etc/crontab")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if etc_opt is .Some(v) {
+        etc_present = true
+        etc_text = clip(v.trim(), 4096u64)
+    }
+
+    let cron_d: Vec<str> = list_dir_names("/etc/cron.d") ?? Vec.new<str>()
+    let spool_files: Vec<str> = Vec.new()
+    let spool_dirs = ["/var/spool/cron/crontabs", "/var/spool/cron"]
+    for dir in spool_dirs {
+        let names: Option<Vec<str>> = list_dir_names(dir)
+        if names is .Some(ns) {
+            for nm in ns {
+                spool_files.push("$dir/$nm")
+            }
+        }
+    }
+    let other_dirs: Vec<str> = Vec.new()
+    let periodic = ["/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly"]
+    for dir in periodic {
+        let names: Option<Vec<str>> = list_dir_names(dir)
+        if names is .Some(ns) {
+            let line: str = "$dir ("
+            std.text.push_u64(mut line, ns.len())
+            line.push("): ")
+            line.push(std.text.join(ns, ","))
+            other_dirs.push(line)
+        }
+    }
+
+    let detail: str = "crontab_ok="
+    std.text.push_bool(mut detail, ct.ok)
+    detail.push(" status=$crontab_status; /etc/crontab=")
+    detail.push(if etc_present { "present" } else { "missing" })
+    detail.push("; cron.d=")
+    std.text.push_u64(mut detail, cron_d.len())
+    detail.push("; spool=")
+    std.text.push_u64(mut detail, spool_files.len())
+    detail.push("; periodic_dirs=")
+    std.text.push_u64(mut detail, other_dirs.len())
+
+    CronInfo {
+        crontab_ok: ct.ok,
+        crontab_status,
+        crontab_output,
+        etc_crontab_present: etc_present,
+        etc_crontab: etc_text,
+        cron_d,
+        spool_files,
+        other_dirs,
+        detail,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shell history files (presence + size)
+// ---------------------------------------------------------------------------
+
+fn collect_history(mut errors: Vec<str>) -> Vec<HistoryFile> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<HistoryFile> = Vec.new()
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0u64 {
+        errors.push("history: HOME is not set")
+        return out
+    }
+    let paths: Vec<str> = Vec.new()
+    let names = [".bash_history", ".zsh_history", ".history", ".python_history", ".mysql_history", ".psql_history", ".sqlite_history"]
+    for nm in names {
+        paths.push(std.path.join(home, nm))
+    }
+    match std.sys.Env.var("HISTFILE") {
+        .Some(hf) => {
+            if hf.len() > 0u64 && !paths.contains(hf.clone()) { paths.push(hf.clone()) }
+        },
+        .None => (),
+    }
+    for p in paths {
+        let item: HistoryFile = try {
+            let st = std.sys.Fs.stat(p)?
+            HistoryFile { path: p.clone(), present: true, size: st.len, detail: "present" }
+        } catch {
+            std.sys.IoError { kind, .. } => HistoryFile {
+                path: p.clone(),
+                present: false,
+                size: 0u64,
+                detail: "missing or unreadable: $kind",
+            },
+        }
+        out.push(item)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Writable / readable interesting files
+// ---------------------------------------------------------------------------
+
+fn collect_writable(docker_writable: bool, mut errors: Vec<str>) -> WritableChecks needs { std.sys.Fs } {
+    let shadow_mode: str = stat_mode_opt("/etc/shadow") ?? ""
+    let passwd_mode: str = stat_mode_opt("/etc/passwd") ?? ""
+
+    let shadow_readable: bool = false
+    let shadow_detail: str = ""
+    try {
+        let bytes = std.sys.Fs.read("/etc/shadow")?
+        let n: u64 = bytes.len()
+        shadow_readable = true
+        shadow_detail = "readable ($n bytes; contents not retained)"
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            shadow_detail = "not readable: $kind"
+        },
+    }
+
+    let passwd_writable: bool = false
+    let passwd_detail: str = ""
+    try {
+        let fd = std.sys.Fs.open("/etc/passwd", std.sys.OpenHow.ReadWrite)?
+        std.sys.Fs.close_quiet(move fd)
+        passwd_writable = true
+        passwd_detail = "opened O_RDWR (permission probe only; no bytes written)"
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            passwd_detail = "not writable: $kind"
+        },
+    }
+
+    let sudoers_bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read("/etc/sudoers")?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let sudoers_readable: bool = sudoers_bytes.is_some()
+
+    WritableChecks {
+        shadow_readable,
+        shadow_detail,
+        etc_shadow_mode: shadow_mode,
+        passwd_writable,
+        passwd_detail,
+        passwd_mode,
+        sudoers_readable,
+        docker_sock_writable: docker_writable,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities from /proc/self/status
+// ---------------------------------------------------------------------------
+
+fn collect_caps(mut errors: Vec<str>) -> CapInfo needs { std.sys.Fs } {
+    let cap_eff_raw: str = ""
+    let cap_prm_raw: str = ""
+    let cap_bnd_raw: str = ""
+    let no_new_privs: str = ""
+    let seccomp: str = ""
+    let st: Option<str> = read_text_logged("/proc/self/status", "caps.status", mut errors)
+    if st is .Some(text) {
+        for line in text.lines() {
+            let t: str = line.trim()
+            if t.starts_with("CapEff:") {
+                cap_eff_raw = field_after_colon(t)
+            } else if t.starts_with("CapPrm:") {
+                cap_prm_raw = field_after_colon(t)
+            } else if t.starts_with("CapBnd:") {
+                cap_bnd_raw = field_after_colon(t)
+            } else if t.starts_with("NoNewPrivs:") {
+                no_new_privs = field_after_colon(t)
+            } else if t.starts_with("Seccomp:") {
+                seccomp = field_after_colon(t)
+            }
+        }
+    }
+    let bits: u64 = parse_hex(cap_eff_raw) ?? 0u64
+    let decoded: Vec<str> = decode_caps(bits)
+    CapInfo {
+        cap_eff_raw,
+        cap_eff_bits: bits,
+        cap_eff_decoded: decoded,
+        cap_prm_raw,
+        cap_bnd_raw,
+        no_new_privs,
+        seccomp,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public collection entry point
+// ---------------------------------------------------------------------------
+
+pub fn collect() -> Report needs { std.sys.Host } {
+    let errors: Vec<str> = Vec.new()
+    let timings: Vec<Timing> = Vec.new()
+
+    let collected_at_utc: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+
+    let t0 = std.time.Timer.start()
+    let host: HostInfo = collect_host(mut errors)
+    timings.push(Timing { name: "host", ms: t0.elapsed_ms() })
+
+    let t1 = std.time.Timer.start()
+    let identity: IdentityInfo = collect_identity(mut errors)
+    timings.push(Timing { name: "identity", ms: t1.elapsed_ms() })
+
+    let t2 = std.time.Timer.start()
+    let (login_users, passwd_entry_count) = collect_passwd(mut errors)
+    timings.push(Timing { name: "passwd", ms: t2.elapsed_ms() })
+
+    let t3 = std.time.Timer.start()
+    let sudo: CmdResult = collect_sudo(mut errors)
+    timings.push(Timing { name: "sudo", ms: t3.elapsed_ms() })
+
+    let t4 = std.time.Timer.start()
+    let (tcp_listeners, tcp_socket_detail) = collect_tcp(mut errors)
+    timings.push(Timing { name: "tcp", ms: t4.elapsed_ms() })
+
+    let t5 = std.time.Timer.start()
+    let network: NetInfo = collect_network(mut errors)
+    timings.push(Timing { name: "network", ms: t5.elapsed_ms() })
+
+    let t6 = std.time.Timer.start()
+    let (env_total, env_secrets) = collect_env()
+    timings.push(Timing { name: "env", ms: t6.elapsed_ms() })
+
+    let t7 = std.time.Timer.start()
+    let (ssh_keys, ssh_detail) = collect_ssh(mut errors)
+    timings.push(Timing { name: "ssh", ms: t7.elapsed_ms() })
+
+    let t8 = std.time.Timer.start()
+    let metadata_probes: Vec<MetadataProbe> = collect_metadata()
+    timings.push(Timing { name: "metadata", ms: t8.elapsed_ms() })
+
+    let t9 = std.time.Timer.start()
+    let docker: DockerSocket = collect_docker(mut errors)
+    timings.push(Timing { name: "docker", ms: t9.elapsed_ms() })
+
+    let t10 = std.time.Timer.start()
+    let packages: PackageInfo = collect_packages(mut errors)
+    timings.push(Timing { name: "packages", ms: t10.elapsed_ms() })
+
+    let t11 = std.time.Timer.start()
+    let cron: CronInfo = collect_cron(mut errors)
+    timings.push(Timing { name: "cron", ms: t11.elapsed_ms() })
+
+    let t12 = std.time.Timer.start()
+    let history: Vec<HistoryFile> = collect_history(mut errors)
+    timings.push(Timing { name: "history", ms: t12.elapsed_ms() })
+
+    let t13 = std.time.Timer.start()
+    let docker_writable: bool = docker.writable
+    let writable: WritableChecks = collect_writable(docker_writable, mut errors)
+    timings.push(Timing { name: "writable", ms: t13.elapsed_ms() })
+
+    let t14 = std.time.Timer.start()
+    let caps: CapInfo = collect_caps(mut errors)
+    timings.push(Timing { name: "caps", ms: t14.elapsed_ms() })
+
+    Report {
+        schema: REPORT_SCHEMA.clone(),
+        tool: TOOL_NAME.clone(),
+        tool_version: TOOL_VERSION.clone(),
+        collected_at_utc,
+        host,
+        identity,
+        login_users,
+        passwd_entry_count,
+        sudo,
+        tcp_listeners,
+        tcp_socket_detail,
+        network,
+        env_total,
+        env_secrets,
+        ssh_keys,
+        ssh_detail,
+        metadata_probes,
+        docker,
+        packages,
+        cron,
+        history,
+        writable,
+        caps,
+        errors,
+        timings,
+    }
+}

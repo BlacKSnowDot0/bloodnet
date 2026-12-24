@@ -1,0 +1,154 @@
+namespace recon;
+
+fn add_line(mut out: str, s: str) {
+    out.push(s)
+    out.push("\n")
+}
+
+/// Serialize a `Report` as pretty-printed JSON.
+pub fn to_json(r: Report) -> str {
+    std.json.encode_pretty<Report>(r)
+}
+
+/// Parse a `Report` from JSON produced by [[to_json]].
+priv fn from_json(text: str) -> Report fails { std.json.Bad } {
+    std.json.decode<Report>(text)?
+}
+
+/// Human-readable multi-line summary of a `Report`.
+pub fn summarize(r: Report) -> str {
+    let out: str = "=== recon report ${r.tool} ${r.tool_version} (${r.schema}) ===\n"
+    add_line(mut out, "collected_at_utc: ${r.collected_at_utc}")
+
+    add_line(mut out, "[host]")
+    add_line(mut out, "  hostname: ${r.host.hostname}")
+    add_line(mut out, "  os=${r.host.os_name} kernel=${r.host.kernel} arch=${r.host.arch}")
+    add_line(mut out, "  os_release: ${r.host.os_release_pretty}")
+    add_line(mut out, "  uptime: ${r.host.uptime_seconds}s (raw '${r.host.uptime_raw}')")
+    add_line(mut out, "  uname: ${r.host.uname}")
+    add_line(mut out, "  proc_version: ${r.host.proc_version}")
+
+    add_line(mut out, "[identity]")
+    add_line(mut out, "  id: ${r.identity.id_output}")
+    add_line(mut out, "  user=${r.identity.user} uid=${r.identity.uid} gid=${r.identity.gid} euid=${r.identity.euid} egid=${r.identity.egid} is_root=${r.identity.is_root}")
+    let group_list: str = std.text.join(r.identity.groups, ",")
+    add_line(mut out, "  groups: $group_list")
+
+    let uh: str = "[login users] "
+    std.text.push_u64(mut uh, r.login_users.len())
+    uh.push(" of ")
+    std.text.push_u64(mut uh, r.passwd_entry_count)
+    uh.push(" /etc/passwd entries")
+    add_line(mut out, uh)
+    for u in r.login_users {
+        add_line(mut out, "  ${u.user} uid=${u.uid} gid=${u.gid} home=${u.home} shell=${u.shell}")
+    }
+
+    add_line(mut out, "[sudo -n -l] ok=${r.sudo.ok} status=${r.sudo.status}")
+    if r.sudo.stdout.trim().len() > 0u64 {
+        add_line(mut out, "  stdout: ${clip(r.sudo.stdout.trim(), 1000u64)}")
+    }
+    if r.sudo.stderr.trim().len() > 0u64 {
+        add_line(mut out, "  stderr: ${clip(r.sudo.stderr.trim(), 1000u64)}")
+    }
+
+    let lh: str = "[listening tcp sockets] count="
+    std.text.push_u64(mut lh, r.tcp_listeners.len())
+    lh.push(" (")
+    lh.push(r.tcp_socket_detail)
+    lh.push(")")
+    add_line(mut out, lh)
+    for l in r.tcp_listeners {
+        let ep: str = if l.proto == "tcp6" { "[${l.ip}]:${l.port}" } else { "${l.ip}:${l.port}" }
+        add_line(mut out, "  ${l.proto} $ep state=${l.state}(${l.state_hex}) uid=${l.uid} inode=${l.inode}")
+    }
+
+    add_line(mut out, "[network] ${r.network.detail}")
+    for i in r.network.interfaces { add_line(mut out, "  iface: ${i}") }
+    for rt in r.network.routes { add_line(mut out, "  route: ${rt}") }
+    for nb in r.network.neighbors { add_line(mut out, "  neigh: ${nb}") }
+
+    let eh: str = "[env] total="
+    std.text.push_u64(mut eh, r.env_total)
+    eh.push(" secret_like=")
+    std.text.push_u64(mut eh, r.env_secrets.len())
+    eh.push(" (values redacted: name, length, first 4 chars only)")
+    add_line(mut out, eh)
+    for e in r.env_secrets {
+        add_line(mut out, "  ${e.name} len=${e.value_len} prefix4=(${e.prefix4}) redacted=${e.redacted}")
+    }
+
+    add_line(mut out, "[ssh] ${r.ssh_detail}")
+    for k in r.ssh_keys {
+        add_line(mut out, "  ${k.name} size=${k.size} mode=${k.mode}")
+    }
+
+    add_line(mut out, "[cloud metadata probes]")
+    for p in r.metadata_probes {
+        add_line(mut out, "  ${p.name} ${p.host}:${p.port}${p.path} -> status=${p.status} reachable=${p.reachable} elapsed_ms=${p.elapsed_ms} resolved=${p.resolved} detail=${p.detail}")
+    }
+
+    add_line(mut out, "[docker socket] path=${r.docker.path} present=${r.docker.present} mode=${r.docker.mode} writable=${r.docker.writable} detail=${r.docker.detail}")
+    add_line(mut out, "[packages] ok=${r.packages.ok} manager=${r.packages.manager} count=${r.packages.count} detail=${r.packages.detail}")
+
+    add_line(mut out, "[cron] ${r.cron.detail}")
+    if r.cron.crontab_output.len() > 0u64 {
+        add_line(mut out, "  crontab: ${clip(r.cron.crontab_output, 1000u64)}")
+    }
+    if r.cron.etc_crontab_present {
+        add_line(mut out, "  /etc/crontab: ${clip(r.cron.etc_crontab, 1000u64)}")
+    }
+    if r.cron.cron_d.len() > 0u64 {
+        let cd: str = std.text.join(r.cron.cron_d, ",")
+        add_line(mut out, "  /etc/cron.d: $cd")
+    }
+    if r.cron.spool_files.len() > 0u64 {
+        let sp: str = std.text.join(r.cron.spool_files, ",")
+        add_line(mut out, "  spool: $sp")
+    }
+    for d in r.cron.other_dirs {
+        add_line(mut out, "  periodic: ${d}")
+    }
+
+    add_line(mut out, "[history files]")
+    for h in r.history {
+        add_line(mut out, "  ${h.path} present=${h.present} size=${h.size} detail=${h.detail}")
+    }
+
+    add_line(mut out, "[writable / readable checks]")
+    add_line(mut out, "  /etc/shadow readable=${r.writable.shadow_readable} mode=${r.writable.etc_shadow_mode} (${r.writable.shadow_detail})")
+    add_line(mut out, "  /etc/passwd writable=${r.writable.passwd_writable} mode=${r.writable.passwd_mode} (${r.writable.passwd_detail})")
+    add_line(mut out, "  /etc/sudoers readable=${r.writable.sudoers_readable} docker_sock_writable=${r.writable.docker_sock_writable}")
+
+    add_line(mut out, "[capabilities] CapEff=${r.caps.cap_eff_raw} bits=${r.caps.cap_eff_bits} CapPrm=${r.caps.cap_prm_raw} CapBnd=${r.caps.cap_bnd_raw} NoNewPrivs=${r.caps.no_new_privs} Seccomp=${r.caps.seccomp}")
+    let cap_list: str = std.text.join(r.caps.cap_eff_decoded, ",")
+    add_line(mut out, "  decoded: $cap_list")
+
+    let errh: str = "[collector errors] count="
+    std.text.push_u64(mut errh, r.errors.len())
+    add_line(mut out, errh)
+    for e in r.errors {
+        add_line(mut out, "  - ${e}")
+    }
+
+    let tl: str = "[timings] "
+    for t in r.timings {
+        tl.push(t.name)
+        tl.push("=")
+        std.text.push_u64(mut tl, t.ms)
+        tl.push("ms ")
+    }
+    add_line(mut out, tl.trim_end().clone())
+    out
+}
+
+/// Print the human-readable summary to stdout; returns false if the write failed.
+pub fn print_summary(r: Report) -> bool needs { std.sys.Stdio } {
+    let s: str = summarize(r)
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

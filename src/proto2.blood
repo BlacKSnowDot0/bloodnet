@@ -1,0 +1,1656 @@
+/// Bloodnet protocol v2: framed NDJSON transport, PSK-authenticated handshake, task/result
+/// messages, chunked file transfer, heartbeat and reconnect policy.
+///
+/// Everything in this package is pure (no sockets, no clock, no OS entropy except the
+/// `needs { std.sys.Random }` helpers at the bottom); the transport glue lives in the caller.
+/// Wire contract: NDJSON frames carrying a `v` field; message layouts are defined by `Message` below.
+namespace proto2;
+
+// ---------------------------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------------------------
+
+/// Protocol version carried in every frame's `v` field.
+pub const VERSION: u64 = 2u64
+
+/// Maximum NDJSON frame size in bytes, excluding the terminating LF.
+pub const MAX_FRAME: u64 = 1_048_576u64
+
+/// Maximum raw bytes carried by one PUT_CHUNK / GET_CHUNK frame (`data` is hex, 2x this).
+pub const MAX_CHUNK: u64 = 16_384u64
+
+/// Maximum file size accepted by a chunked transfer (64 MiB).
+pub const MAX_TRANSFER: u64 = 67_108_864u64
+
+/// Files larger than this many bytes must use the chunked transfer plane.
+pub const INLINE_LIMIT: u64 = 65_536u64
+
+/// Failed AUTH attempts allowed on one connection before the server closes it.
+pub const MAX_AUTH_FAILURES: u64 = 3u64
+
+/// Maximum number of concurrent inbound transfers held by one `XferReceiver`.
+pub const MAX_ACTIVE_XFERS: u64 = 4u64
+
+/// `XferAck.code` value meaning success.
+pub const CODE_OK: u64 = 0u64
+
+/// Hex length of a 16-byte nonce.
+pub const NONCE_HEX_LEN: u64 = 32u64
+
+/// Hex length of a 32-byte HMAC-SHA256 tag or derived key.
+pub const MAC_HEX_LEN: u64 = 64u64
+
+/// Hex length of a 32-byte SHA-256 / BLAKE3 digest.
+pub const DIGEST_HEX_LEN: u64 = 64u64
+
+/// Minimum decoded PSK length in bytes (128 bits).
+pub const PSK_MIN_BYTES: u64 = 16u64
+
+/// Decoded length of the per-connection nonce seed in bytes (256 bits).
+pub const SEED_BYTES: u64 = 32u64
+
+pub const MAX_ID_LEN: u64 = 64u64
+pub const MAX_HOST_LEN: u64 = 255u64
+pub const MAX_OS_LEN: u64 = 32u64
+pub const MAX_ARCH_LEN: u64 = 32u64
+pub const MAX_XFER_ID_LEN: u64 = 32u64
+pub const MAX_PATH_LEN: u64 = 1024u64
+
+/// Reconnect backoff base: attempt 0 waits in [250, 500] ms.
+pub const BACKOFF_BASE_MS: u64 = 500u64
+
+/// Reconnect backoff ceiling: delays never exceed this many ms.
+pub const BACKOFF_MAX_MS: u64 = 60_000u64
+
+/// Send a PING when nothing has been transmitted for this long.
+pub const HEARTBEAT_INTERVAL_MS: u64 = 15_000u64
+
+/// Declare the peer dead when nothing has been received for this long.
+pub const HEARTBEAT_TIMEOUT_MS: u64 = 45_000u64
+
+pub const DIGEST_SHA256: str = "sha256"
+pub const DIGEST_BLAKE3: str = "blake3"
+
+/// Domain-separation labels. The transcript follows the label directly.
+pub const LABEL_AUTH: str = "bloodnet-v2 auth|"
+pub const LABEL_SERVER_OK: str = "bloodnet-v2 server-ok|"
+pub const LABEL_SID: str = "bloodnet-v2 sid|"
+pub const LABEL_K_C2S: str = "bloodnet-v2 k-c2s|"
+pub const LABEL_K_S2C: str = "bloodnet-v2 k-s2c|"
+pub const LABEL_NONCE: str = "bloodnet-v2 nonce|"
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// Local configuration errors raised while constructing protocol state.
+@derive(std.Eq, std.Show, Copy)
+pub enum ProtoError {
+    /// PSK hex is malformed or decodes to fewer than `PSK_MIN_BYTES` bytes.
+    BadPsk,
+    /// Nonce seed hex is malformed or not exactly `SEED_BYTES` bytes.
+    BadSeed,
+    /// Bot identity fields violate the HELLO field limits.
+    BadIdentity,
+}
+
+/// Wire error codes carried in `Error.code` and `XferAck.code` (`0` = success).
+@derive(std.Eq, std.Show, Copy)
+pub enum ErrorCode {
+    /// 1000: frame is not a valid JSON message for this protocol.
+    BadFrame,
+    /// 1001: frame exceeds `MAX_FRAME` bytes.
+    FrameTooLarge,
+    /// 1002: `v` field is not `VERSION`.
+    UnsupportedVersion,
+    /// 1003: message kind is not allowed in the current phase (or duplicate challenge).
+    UnexpectedMessage,
+    /// 1004: AUTH MAC mismatch, malformed MAC, server confirmation mismatch, or nonce reflection.
+    AuthFailed,
+    /// 1005: `MAX_AUTH_FAILURES` reached; sent after the final `auth_fail`, then the connection closes.
+    AuthLocked,
+    /// 1006: semantic violation (bad HELLO fields, zero task id, TASK sent to server, ...).
+    ProtocolViolation,
+    /// 1100: CHUNK/END references an unknown transfer id.
+    TransferNotFound,
+    /// 1101: BEGIN reuses an active transfer id.
+    TransferExists,
+    /// 1102: `MAX_ACTIVE_XFERS` transfers are already open.
+    TooManyTransfers,
+    /// 1103: BEGIN metadata invalid (xfer id, path, task id, total size, digest alg).
+    BadTransferMeta,
+    /// 1104: PUT_* message addressed a GET transfer or vice versa.
+    BadTransferKind,
+    /// 1105: chunk offset is ahead of the next expected offset.
+    ChunkOutOfOrder,
+    /// 1106: chunk offset is behind the next expected offset (duplicate/retransmit).
+    ChunkDuplicate,
+    /// 1107: chunk is empty, larger than `MAX_CHUNK`, or would pass `total_size`.
+    ChunkSize,
+    /// 1108: END arrived before `total_size` bytes were received.
+    SizeMismatch,
+    /// 1109: final digest does not match the reassembled bytes; the transfer is dropped.
+    DigestMismatch,
+    /// 1110: a hex field (chunk data, final digest) is malformed; reported in `XferAck.code`.
+    BadHex,
+    /// 1200: internal invariant failure (for example an impossible ack offset).
+    InternalError,
+}
+
+pub fn ErrorCode.to_u64(c: ErrorCode) -> u64 {
+    match c {
+        .BadFrame => 1000u64,
+        .FrameTooLarge => 1001u64,
+        .UnsupportedVersion => 1002u64,
+        .UnexpectedMessage => 1003u64,
+        .AuthFailed => 1004u64,
+        .AuthLocked => 1005u64,
+        .ProtocolViolation => 1006u64,
+        .TransferNotFound => 1100u64,
+        .TransferExists => 1101u64,
+        .TooManyTransfers => 1102u64,
+        .BadTransferMeta => 1103u64,
+        .BadTransferKind => 1104u64,
+        .ChunkOutOfOrder => 1105u64,
+        .ChunkDuplicate => 1106u64,
+        .ChunkSize => 1107u64,
+        .SizeMismatch => 1108u64,
+        .DigestMismatch => 1109u64,
+        .BadHex => 1110u64,
+        .InternalError => 1200u64,
+    }
+}
+
+pub fn ErrorCode.wire_name(c: ErrorCode) -> str {
+    match c {
+        .BadFrame => "bad_frame",
+        .FrameTooLarge => "frame_too_large",
+        .UnsupportedVersion => "unsupported_version",
+        .UnexpectedMessage => "unexpected_message",
+        .AuthFailed => "auth_failed",
+        .AuthLocked => "auth_locked",
+        .ProtocolViolation => "protocol_violation",
+        .TransferNotFound => "transfer_not_found",
+        .TransferExists => "transfer_exists",
+        .TooManyTransfers => "too_many_transfers",
+        .BadTransferMeta => "bad_transfer_meta",
+        .BadTransferKind => "bad_transfer_kind",
+        .ChunkOutOfOrder => "chunk_out_of_order",
+        .ChunkDuplicate => "chunk_duplicate",
+        .ChunkSize => "chunk_size",
+        .SizeMismatch => "size_mismatch",
+        .DigestMismatch => "digest_mismatch",
+        .BadHex => "bad_hex",
+        .InternalError => "internal_error",
+    }
+}
+
+/// Whether an Error frame carrying `c` tells the receiver the peer is closing the connection.
+pub fn ErrorCode.is_fatal(c: ErrorCode) -> bool {
+    match c {
+        .BadFrame | .FrameTooLarge | .UnsupportedVersion | .UnexpectedMessage | .AuthFailed | .AuthLocked | .ProtocolViolation | .InternalError => true,
+        _ => false,
+    }
+}
+
+/// Numeric form of `ErrorCode.is_fatal`: session/control codes are fatal, transfer-plane codes
+/// (1100..1199) are not.
+pub fn error_code_is_fatal(code: u64) -> bool {
+    code < 1100u64 || code >= 1200u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small text / hex helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Decodes hex (either case) into bytes; `.None` on odd length or a non-hex byte.
+pub fn hex_bytes(s: str) -> Option<Vec<u8>> {
+    let r: Result<Vec<u8>, std.Malformed> = try { std.enc.hex_decode_vec(s)? }
+    match r {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Lowercase hex encoding of `v`.
+pub fn to_hex(v: [u8]) -> str {
+    std.enc.hex_str(v)
+}
+
+/// Whether `s` is an even-length string of ASCII hex digits (either case).
+pub fn is_hex(s: str) -> bool {
+    if (s.len() & 1u64) != 0u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether `s` is exactly `n` ASCII hex digits (either case).
+pub fn is_hex_len(s: str, n: u64) -> bool {
+    s.len() == n && is_hex(s)
+}
+
+/// Lowercase canonical form of a valid hex string; `.None` if it is not hex.
+pub fn normalize_hex(s: str) -> Option<str> {
+    match hex_bytes(s) {
+        .Some(b) => Option.Some(std.enc.hex_str(b)),
+        .None => Option.None,
+    }
+}
+
+/// Whether `s` is 1..=`max_len` bytes and contains no ASCII control characters.
+priv fn clean_text(s: str, min_len: u64, max_len: u64) -> bool {
+    if s.len() < min_len || s.len() > max_len { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+/// Validates HELLO identity fields: printable, within field limits, non-empty id/os/arch.
+pub fn valid_identity(id: str, host: str, os: str, arch: str) -> bool {
+    clean_text(id, 1u64, MAX_ID_LEN)
+        && clean_text(host, 0u64, MAX_HOST_LEN)
+        && clean_text(os, 1u64, MAX_OS_LEN)
+        && clean_text(arch, 1u64, MAX_ARCH_LEN)
+}
+
+/// Validates a transfer id: 1..=`MAX_XFER_ID_LEN` chars of `[a-z0-9_-]`.
+pub fn valid_xfer_id(s: str) -> bool {
+    if s.len() < 1u64 || s.len() > MAX_XFER_ID_LEN { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates a transfer path: 1..=`MAX_PATH_LEN` bytes, no control characters.
+pub fn valid_path(s: str) -> bool {
+    clean_text(s, 1u64, MAX_PATH_LEN)
+}
+
+/// The v2 task ops.
+pub fn is_valid_op(op: str) -> bool {
+    match op {
+        "exec" | "put" | "get" | "sleep" | "persist" | "unpersist" | "socks" | "forward" | "attack" | "scan" | "recon" | "exit" | "ping" => true,
+        _ => false,
+    }
+}
+
+/// Whether a file of `size` bytes must use the chunked transfer plane (> `INLINE_LIMIT`).
+pub fn needs_chunked(size: u64) -> bool {
+    size > INLINE_LIMIT
+}
+
+/// Finds byte `b` in `bs`, returning its index.
+pub fn find_byte(bs: [u8], b: u8) -> Option<u64> {
+    for i in 0..bs.len() {
+        if bs[i] == b { return Option.Some(i) }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Digest helpers
+// ---------------------------------------------------------------------------------------------
+
+pub fn is_digest_alg(alg: str) -> bool {
+    alg == DIGEST_SHA256 || alg == DIGEST_BLAKE3
+}
+
+/// Lowercase hex digest of `data` under `alg` (`"sha256"` or `"blake3"`); `.None` for unknown alg.
+pub fn digest_hex(alg: str, data: [u8]) -> Option<str> {
+    if alg == DIGEST_SHA256 {
+        let d: [u8; 32] = std.crypto.sha256(data)
+        return Option.Some(std.enc.hex_32(d))
+    }
+    if alg == DIGEST_BLAKE3 {
+        let d: [u8; 32] = std.hash.blake3(data)
+        return Option.Some(std.enc.hex_32(d))
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handshake crypto
+// ---------------------------------------------------------------------------------------------
+
+/// Length-prefixed, unambiguous encoding of one transcript field: `<len>:<bytes>;`.
+priv fn lp_push(mut out: str, s: str) {
+    std.text.push_u64(mut out, s.len)
+    out.push(":")
+    out.push(s)
+    out.push(";")
+}
+
+/// Canonical handshake transcript: length-prefixed domain tag, identity fields, pid decimal,
+/// and both nonces. Every MAC and derived key binds all of these bytes.
+pub fn transcript(id: str, host: str, os: str, arch: str, pid: u64, nonce_b: str, nonce_s: str) -> str {
+    let out = ""
+    lp_push(mut out, "bloodnet-v2 handshake")
+    lp_push(mut out, id)
+    lp_push(mut out, host)
+    lp_push(mut out, os)
+    lp_push(mut out, arch)
+    let p = ""
+    std.text.push_u64(mut p, pid)
+    lp_push(mut out, p)
+    lp_push(mut out, nonce_b)
+    lp_push(mut out, nonce_s)
+    out
+}
+
+/// Everything both sides derive from the PSK and the handshake transcript.
+@derive(std.Eq, std.Show)
+pub struct HandshakeMaterial {
+    pub transcript: str,
+    /// HMAC-SHA256(PSK, LABEL_AUTH || transcript); the bot sends this in AUTH.
+    pub auth_mac: str,
+    /// HMAC-SHA256(PSK, LABEL_SERVER_OK || transcript); the server returns this in AUTH_OK.
+    pub server_mac: str,
+    /// First 16 bytes of HMAC-SHA256(PSK, LABEL_SID || transcript).
+    pub session_id: str,
+    /// 32-byte key for server -> bot records (hex).
+    pub k_c2s: str,
+    /// 32-byte key for bot -> server records (hex).
+    pub k_s2c: str,
+}
+
+priv fn mac_labeled(psk: [u8], label: str, text: str) -> [u8; 32] {
+    let input = "$label$text"
+    let bytes = std.bytes.of_str(input)
+    std.crypto.hmac_sha256(psk, bytes.view_of())
+}
+
+/// Derives auth MAC, server confirmation MAC, session id and both traffic keys.
+pub fn handshake_material(psk: [u8], id: str, host: str, os: str, arch: str, pid: u64, nonce_b: str, nonce_s: str) -> HandshakeMaterial {
+    let t = transcript(id, host, os, arch, pid, nonce_b, nonce_s)
+    let auth_tag: [u8; 32] = mac_labeled(psk, LABEL_AUTH, t)
+    let server_tag: [u8; 32] = mac_labeled(psk, LABEL_SERVER_OK, t)
+    let sid_tag: [u8; 32] = mac_labeled(psk, LABEL_SID, t)
+    let c2s_tag: [u8; 32] = mac_labeled(psk, LABEL_K_C2S, t)
+    let s2c_tag: [u8; 32] = mac_labeled(psk, LABEL_K_S2C, t)
+    HandshakeMaterial {
+        transcript: t,
+        auth_mac: std.enc.hex_32(auth_tag),
+        server_mac: std.enc.hex_32(server_tag),
+        session_id: std.enc.hex_str(sid_tag[0..16]),
+        k_c2s: std.enc.hex_32(c2s_tag),
+        k_s2c: std.enc.hex_32(s2c_tag),
+    }
+}
+
+/// Constant-time verification of a hex MAC over `label || text` under `psk`.
+priv fn verify_mac(psk: [u8], label: str, text: str, mac_hex: str) -> bool {
+    if !is_hex_len(mac_hex, MAC_HEX_LEN) { return false }
+    let tag: Vec<u8> = hex_bytes(mac_hex) ?? Vec.new<u8>()
+    if tag.len() != 32u64 { return false }
+    let input = "$label$text"
+    let bytes = std.bytes.of_str(input)
+    std.crypto.hmac_sha256_verify(psk, bytes.view_of(), tag.view_of())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wire messages
+// ---------------------------------------------------------------------------------------------
+
+/// One protocol v2 frame. NDJSON: `std.json.encode<Message>(msg)` + `"\n"`.
+///
+/// Every variant carries `v: u64` (`VERSION`) and is tagged by `kind` in snake_case.
+/// Unknown keys and duplicate keys are rejected (`deny_unknown_fields`).
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum Message {
+    /// Bot -> server: identity and client nonce (16 random bytes, hex).
+    Hello { v: u64, id: str, host: str, os: str, arch: str, pid: u64, nonce_b: str },
+    /// Server -> bot: server nonce (16 random bytes, hex).
+    Challenge { v: u64, nonce_s: str },
+    /// Bot -> server: HMAC-SHA256(PSK, LABEL_AUTH || transcript), hex.
+    Auth { v: u64, mac: str },
+    /// Server -> bot: session id and HMAC-SHA256(PSK, LABEL_SERVER_OK || transcript), hex.
+    AuthOk { v: u64, session_id: str, server_mac: str },
+    /// Server -> bot: AUTH rejected; `attempts_left == 0` means the server is closing.
+    AuthFail { v: u64, attempts_left: u64, reason: str },
+    /// Server -> bot: run `op` with `arg`; `data` is optional (default "").
+    Task {
+        v: u64,
+        task_id: u64,
+        op: str,
+        arg: str,
+        @std.Json(default: true, omit_empty: true) data: str,
+    },
+    /// Bot -> server: outcome of `task_id`; `data` (hex) is optional (default "").
+    Result {
+        v: u64,
+        task_id: u64,
+        ok: bool,
+        output: str,
+        @std.Json(default: true, omit_empty: true) data: str,
+    },
+    /// Sender -> receiver: open an inbound PUT transfer (`path` is the destination).
+    PutBegin { v: u64, xfer_id: str, task_id: u64, path: str, total_size: u64, digest_alg: str },
+    /// Sender -> receiver: chunk at `offset` (`data` is hex, 1..=`MAX_CHUNK` raw bytes).
+    PutChunk { v: u64, xfer_id: str, offset: u64, data: str },
+    /// Sender -> receiver: all bytes sent; `digest` is the hex digest of the whole file.
+    PutEnd { v: u64, xfer_id: str, digest: str },
+    /// Bot -> server: open a GET transfer (the bot is sending a file the server asked for).
+    GetBegin { v: u64, xfer_id: str, task_id: u64, path: str, total_size: u64, digest_alg: str },
+    /// Bot -> server: chunk at `offset` (`data` is hex).
+    GetChunk { v: u64, xfer_id: str, offset: u64, data: str },
+    /// Bot -> server: all bytes sent; `digest` is the hex digest of the whole file.
+    GetEnd { v: u64, xfer_id: str, digest: str },
+    /// Receiver -> sender: acknowledgement for BEGIN, each CHUNK, and END.
+    /// `final` is true only on the END response (success or terminal failure).
+    XferAck { v: u64, xfer_id: str, ok: bool, final: bool, next_offset: u64, code: u64, detail: str },
+    /// Either direction: heartbeat request; the peer answers with PONG echoing `seq` and `ts_ms`.
+    Ping { v: u64, seq: u64, ts_ms: u64 },
+    /// Either direction: heartbeat answer.
+    Pong { v: u64, seq: u64, ts_ms: u64 },
+    /// Either direction: protocol error; fatal codes are followed by close.
+    Error { v: u64, code: u64, detail: str },
+    /// Either direction: graceful close.
+    Bye { v: u64, reason: str },
+}
+
+/// Wire kind name of `msg` (the `kind` tag value).
+pub fn Message.kind(msg: Message) -> str {
+    match msg {
+        .Hello { .. } => "hello",
+        .Challenge { .. } => "challenge",
+        .Auth { .. } => "auth",
+        .AuthOk { .. } => "auth_ok",
+        .AuthFail { .. } => "auth_fail",
+        .Task { .. } => "task",
+        .Result { .. } => "result",
+        .PutBegin { .. } => "put_begin",
+        .PutChunk { .. } => "put_chunk",
+        .PutEnd { .. } => "put_end",
+        .GetBegin { .. } => "get_begin",
+        .GetChunk { .. } => "get_chunk",
+        .GetEnd { .. } => "get_end",
+        .XferAck { .. } => "xfer_ack",
+        .Ping { .. } => "ping",
+        .Pong { .. } => "pong",
+        .Error { .. } => "error",
+        .Bye { .. } => "bye",
+    }
+}
+
+/// The `v` field of `msg`.
+pub fn Message.version(msg: Message) -> u64 {
+    match msg {
+        .Hello { v, .. } => v,
+        .Challenge { v, .. } => v,
+        .Auth { v, .. } => v,
+        .AuthOk { v, .. } => v,
+        .AuthFail { v, .. } => v,
+        .Task { v, .. } => v,
+        .Result { v, .. } => v,
+        .PutBegin { v, .. } => v,
+        .PutChunk { v, .. } => v,
+        .PutEnd { v, .. } => v,
+        .GetBegin { v, .. } => v,
+        .GetChunk { v, .. } => v,
+        .GetEnd { v, .. } => v,
+        .XferAck { v, .. } => v,
+        .Ping { v, .. } => v,
+        .Pong { v, .. } => v,
+        .Error { v, .. } => v,
+        .Bye { v, .. } => v,
+    }
+}
+
+/// Whether `msg` belongs to the chunked transfer plane (BEGIN/CHUNK/END/ACK).
+pub fn is_xfer_message(msg: Message) -> bool {
+    match msg {
+        .PutBegin { .. } | .PutChunk { .. } | .PutEnd { .. } | .GetBegin { .. } | .GetChunk { .. } | .GetEnd { .. } | .XferAck { .. } => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// NDJSON framing
+// ---------------------------------------------------------------------------------------------
+
+/// Why a frame or line was rejected. Every `FrameError` is fatal on the wire.
+@derive(std.Eq, std.Show)
+pub enum FrameError {
+    /// The line was empty (a lone LF or CRLF).
+    Empty,
+    /// The line exceeded `MAX_FRAME` bytes; `size` is the observed byte count.
+    TooLarge { size: u64 },
+    /// The line bytes were not valid UTF-8.
+    BadUtf8,
+    /// `std.json` rejected the line; `at` is the byte offset, `detail` what was expected.
+    BadJson { at: u64, detail: str },
+    /// The `v` field was present and not `VERSION`.
+    BadVersion { found: u64 },
+}
+
+/// Encodes `msg` as one NDJSON frame including the terminating `"\n"`.
+pub fn encode_frame(msg: Message) -> str {
+    let s = std.json.encode<Message>(msg)
+    s.push("\n")
+    s
+}
+
+/// Encodes `msg` only if the frame (without LF) fits in `MAX_FRAME`; `.None` otherwise.
+pub fn try_encode_frame(msg: Message) -> Option<str> {
+    let s = encode_frame(msg)
+    if s.len() - 1u64 <= MAX_FRAME { Option.Some(s) } else { Option.None }
+}
+
+priv fn probe_version(line: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let r: Result<u64, std.json.Bad> = try { c.field("v")?.as_u64()? }
+    match r {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Decodes one frame body (no trailing LF; a trailing CR is tolerated) into a typed `Message`.
+/// Enforces `MAX_FRAME`, the `v == VERSION` check, strict JSON typing, and `deny_unknown_fields`.
+pub fn decode_frame(line: str) -> Message fails { FrameError } {
+    if line.len() == 0u64 { fail FrameError.Empty }
+    if line.len() > MAX_FRAME { fail FrameError.TooLarge { size: line.len() } }
+    let body: str = if line.byte(line.len() - 1u64) == 13u8 { line[0..line.len() - 1u64].clone() } else { line.clone() }
+    if body.len() == 0u64 { fail FrameError.Empty }
+    match probe_version(body) {
+        .Some(v) => if v != VERSION { fail FrameError.BadVersion { found: v } },
+        .None => {}
+    }
+    let decoded: Result<Message, std.json.Bad> = try { std.json.decode<Message>(body)? }
+    let msg: Message = match decoded {
+        .Ok(m) => m,
+        .Err(bad) => {
+            let d = match bad.field {
+                .Some(f) => "field `$f`: expected ${bad.expected}, found ${bad.found}",
+                .None => "expected ${bad.expected}, found ${bad.found}",
+            }
+            fail FrameError.BadJson { at: bad.at, detail: d }
+        }
+    }
+    let v = msg.version()
+    if v != VERSION { fail FrameError.BadVersion { found: v } }
+    msg
+}
+
+/// Result of polling a `Framer` for the next NDJSON line.
+@derive(std.Eq, std.Show)
+pub enum FramePoll {
+    /// One complete non-empty line; `text` is the frame body without LF (and without one CR).
+    Line { text: str },
+    /// No complete line yet; feed more bytes.
+    NeedMore,
+    /// The next line was empty.
+    Empty,
+    /// A line exceeded `MAX_FRAME`; `size` is the observed length (>= `MAX_FRAME + 1`).
+    TooLarge { size: u64 },
+    /// The next line was not valid UTF-8.
+    BadUtf8,
+}
+
+/// Incremental NDJSON splitter with a hard frame limit.
+///
+/// Feed received bytes with `push`, then drain complete lines with `next` until it returns
+/// `NeedMore`. The LF terminator is consumed and not included in `text`. One trailing CR before
+/// LF is stripped (CRLF tolerance) and counts toward the `MAX_FRAME` limit.
+pub struct Framer {
+    buf: std.bytes.Bytes,
+    discarding: bool,
+}
+
+pub fn Framer.new() -> Framer {
+    Framer { buf: std.bytes.Bytes.new(), discarding: false }
+}
+
+/// Bytes currently buffered (not yet returned as a line).
+pub fn Framer.buffered(f: Framer) -> u64 {
+    f.buf.len()
+}
+
+/// Appends received bytes. While dropping the tail of an oversized line (`TooLarge` was
+/// returned before its LF arrived), bytes up to and including the next LF are discarded; any
+/// bytes after that LF begin the next line.
+pub fn Framer.push(mut f: Framer, chunk: [u8]) {
+    if !f.discarding {
+        f.buf.push_bytes(chunk)
+        return
+    }
+    match find_byte(chunk, 10u8) {
+        .Some(pos) => {
+            f.discarding = false
+            if pos + 1u64 < chunk.len() {
+                f.buf.push_bytes(chunk[pos + 1u64..chunk.len()])
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Returns the next complete line, or `NeedMore`, or a framing failure.
+pub fn Framer.next(mut f: Framer) -> FramePoll {
+    if f.discarding { return FramePoll.NeedMore }
+    let found: Option<u64> = find_byte(f.buf.view_of(), 10u8)
+    match found {
+        .Some(pos) => {
+            if pos > MAX_FRAME {
+                f.buf.consume(pos + 1u64)
+                return FramePoll.TooLarge { size: pos }
+            }
+            let end = if pos > 0u64 && f.buf.view_of()[pos - 1u64] == 13u8 { pos - 1u64 } else { pos }
+            let conv: Result<str, std.Malformed> = try { f.buf.to_str_range(0u64, end)? }
+            f.buf.consume(pos + 1u64)
+            match conv {
+                .Err(_) => FramePoll.BadUtf8,
+                .Ok(text) => {
+                    if text.len() == 0u64 { FramePoll.Empty } else { FramePoll.Line { text } }
+                }
+            }
+        }
+        .None => {
+            let len = f.buf.len()
+            if len > MAX_FRAME {
+                f.buf.clear()
+                f.discarding = true
+                return FramePoll.TooLarge { size: len }
+            }
+            FramePoll.NeedMore
+        }
+    }
+}
+
+/// The Error frame a peer should send before closing for a framing failure.
+pub fn frame_error_message(err: FrameError) -> Message {
+    match err {
+        .Empty => Message.Error { v: VERSION, code: ErrorCode.BadFrame.to_u64(), detail: "empty frame" },
+        .TooLarge { size } => Message.Error { v: VERSION, code: ErrorCode.FrameTooLarge.to_u64(), detail: "frame exceeds $MAX_FRAME bytes ($size observed)" },
+        .BadUtf8 => Message.Error { v: VERSION, code: ErrorCode.BadFrame.to_u64(), detail: "frame is not valid UTF-8" },
+        .BadJson { at, detail } => Message.Error { v: VERSION, code: ErrorCode.BadFrame.to_u64(), detail: "malformed frame at byte $at: $detail" },
+        .BadVersion { found } => Message.Error { v: VERSION, code: ErrorCode.UnsupportedVersion.to_u64(), detail: "unsupported protocol version $found" },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tasks and actions
+// ---------------------------------------------------------------------------------------------
+
+/// A validated TASK payload handed to the executor.
+@derive(std.Eq, std.Show)
+pub struct Task {
+    pub task_id: u64,
+    pub op: str,
+    pub arg: str,
+    pub data: str,
+}
+
+/// A RESULT payload handed to the server/operator.
+@derive(std.Eq, std.Show)
+pub struct TaskResult {
+    pub task_id: u64,
+    pub ok: bool,
+    pub output: str,
+    pub data: str,
+}
+
+/// What the transport/executor must do after a `step` (in order).
+@derive(std.Eq, std.Show)
+pub enum Action {
+    /// Encode and write this frame to the peer.
+    Send(Message),
+    /// Flush any queued frames, then close the connection. No further frames are sent or read.
+    Close,
+    /// Bot side: execute this task and reply with a Result.
+    DeliverTask(Task),
+    /// Server side: deliver this result to the operator.
+    DeliverResult(TaskResult),
+    /// Transfer-plane message for `XferReceiver.handle` / `OutXfer.on_ack`.
+    Xfer(Message),
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connection state machine
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Role {
+    Server,
+    Bot,
+}
+
+/// Session phase. Both roles use the same four phases:
+/// - `AwaitHello`: server expects HELLO; bot has not started (`start` sends HELLO).
+/// - `AwaitAuth`: server has sent CHALLENGE and expects AUTH; bot has sent HELLO / AUTH.
+/// - `Ready`: handshake finished; tasks, results, heartbeats, transfers flow.
+/// - `Closing`: terminal; `step` ignores every message and returns no actions.
+@derive(std.Eq, std.Show, Copy)
+pub enum Phase {
+    AwaitHello,
+    AwaitAuth,
+    Ready,
+    Closing,
+}
+
+/// Bot identity announced in HELLO.
+@derive(std.Eq, std.Show)
+pub struct Identity {
+    pub id: str,
+    pub host: str,
+    pub os: str,
+    pub arch: str,
+    pub pid: u64,
+}
+
+priv fn empty_identity() -> Identity {
+    Identity { id: "", host: "", os: "", arch: "", pid: 0u64 }
+}
+
+/// Established session: id and both traffic keys (hex, 32 bytes each).
+@derive(std.Eq, std.Show)
+pub struct Session {
+    pub id: str,
+    pub k_c2s: str,
+    pub k_s2c: str,
+}
+
+/// Raw 32-byte key for server -> bot records.
+pub fn Session.c2s_bytes(s: Session) -> Option<Vec<u8>> {
+    hex_bytes(s.k_c2s)
+}
+
+/// Raw 32-byte key for bot -> server records.
+pub fn Session.s2c_bytes(s: Session) -> Option<Vec<u8>> {
+    hex_bytes(s.k_s2c)
+}
+
+/// Pure connection state: role, phase, PSK, nonce generator, handshake scratch, session.
+pub struct ConnState {
+    role: Role,
+    phase: Phase,
+    psk: Vec<u8>,
+    nonce_seed: Vec<u8>,
+    nonce_ctr: u64,
+    failures: u64,
+    me: Identity,
+    peer: Option<Identity>,
+    nonce_b: str,
+    nonce_s: str,
+    session: Option<Session>,
+    close_reason: str,
+}
+
+priv fn psk_from_hex(hex: str) -> Vec<u8> fails { ProtoError } {
+    match hex_bytes(hex) {
+        .Some(v) => {
+            if v.len() < PSK_MIN_BYTES { fail ProtoError.BadPsk }
+            v
+        }
+        .None => fail ProtoError.BadPsk,
+    }
+}
+
+priv fn seed_from_hex(hex: str) -> Vec<u8> fails { ProtoError } {
+    match hex_bytes(hex) {
+        .Some(v) => {
+            if v.len() != SEED_BYTES { fail ProtoError.BadSeed }
+            v
+        }
+        .None => fail ProtoError.BadSeed,
+    }
+}
+
+/// New server-side connection state in `AwaitHello`. `psk_hex` must decode to >= 16 bytes;
+/// `nonce_seed_hex` must decode to exactly 32 bytes (from `random_seed_hex` or per-process entropy).
+pub fn ConnState.server(psk_hex: str, nonce_seed_hex: str) -> ConnState fails { ProtoError } {
+    let psk = psk_from_hex(psk_hex)?
+    let seed = seed_from_hex(nonce_seed_hex)?
+    ConnState {
+        role: .Server,
+        phase: .AwaitHello,
+        psk,
+        nonce_seed: seed,
+        nonce_ctr: 0u64,
+        failures: 0u64,
+        me: empty_identity(),
+        peer: Option.None,
+        nonce_b: "",
+        nonce_s: "",
+        session: Option.None,
+        close_reason: "",
+    }
+}
+
+/// New bot-side connection state in `AwaitHello`; call `start` to send HELLO.
+pub fn ConnState.bot(psk_hex: str, nonce_seed_hex: str, me: Identity) -> ConnState fails { ProtoError } {
+    let psk = psk_from_hex(psk_hex)?
+    let seed = seed_from_hex(nonce_seed_hex)?
+    if !valid_identity(me.id, me.host, me.os, me.arch) { fail ProtoError.BadIdentity }
+    ConnState {
+        role: .Bot,
+        phase: .AwaitHello,
+        psk,
+        nonce_seed: seed,
+        nonce_ctr: 0u64,
+        failures: 0u64,
+        me: me.clone(),
+        peer: Option.None,
+        nonce_b: "",
+        nonce_s: "",
+        session: Option.None,
+        close_reason: "",
+    }
+}
+
+pub fn ConnState.phase(s: ConnState) -> Phase { s.phase }
+pub fn ConnState.role(s: ConnState) -> Role { s.role }
+pub fn ConnState.failures(s: ConnState) -> u64 { s.failures }
+pub fn ConnState.is_ready(s: ConnState) -> bool { s.phase == Phase.Ready }
+pub fn ConnState.close_reason(s: ConnState) -> str { s.close_reason.clone() }
+
+/// The bot's own identity (empty identity on a server state).
+pub fn ConnState.me(s: ConnState) -> Identity {
+    Identity { id: s.me.id.clone(), host: s.me.host.clone(), os: s.me.os.clone(), arch: s.me.arch.clone(), pid: s.me.pid }
+}
+
+/// The peer identity learned from HELLO (server side), `.None` before HELLO.
+pub fn ConnState.peer(s: ConnState) -> Option<Identity> {
+    match s.peer {
+        .Some(p) => Option.Some(Identity { id: p.id.clone(), host: p.host.clone(), os: p.os.clone(), arch: p.arch.clone(), pid: p.pid }),
+        .None => Option.None,
+    }
+}
+
+/// Clone of the established session, `.None` before `Ready`.
+pub fn ConnState.session(s: ConnState) -> Option<Session> {
+    match s.session {
+        .Some(x) => Option.Some(Session { id: x.id.clone(), k_c2s: x.k_c2s.clone(), k_s2c: x.k_s2c.clone() }),
+        .None => Option.None,
+    }
+}
+
+/// Session id once `Ready`, `.None` otherwise.
+pub fn ConnState.session_id(s: ConnState) -> Option<str> {
+    match s.session {
+        .Some(x) => Option.Some(x.id.clone()),
+        .None => Option.None,
+    }
+}
+
+/// Draws the next handshake nonce: first 16 bytes of HMAC-SHA256(seed, LABEL_NONCE || role || ctr),
+/// lowercase hex (32 chars). Unpredictable without the seed, unique per connection via `ctr`.
+priv fn next_nonce(mut s: ConnState) -> str {
+    s.nonce_ctr += 1u64
+    let label = LABEL_NONCE.clone()
+    match s.role {
+        .Server => label.push("s|"),
+        .Bot => label.push("b|"),
+    }
+    std.text.push_u64(mut label, s.nonce_ctr)
+    let input = std.bytes.of_str(label)
+    let tag: [u8; 32] = std.crypto.hmac_sha256(s.nonce_seed.view_of(), input.view_of())
+    std.enc.hex_str(tag[0..16])
+}
+
+priv fn peer_of(s: ConnState) -> Identity {
+    match s.peer {
+        .Some(p) => Identity { id: p.id.clone(), host: p.host.clone(), os: p.os.clone(), arch: p.arch.clone(), pid: p.pid },
+        .None => empty_identity(),
+    }
+}
+
+/// Enters `Closing`, returns an Error frame and a Close action. A no-op on an already-closing
+/// state.
+priv fn fail_step(move s: ConnState, code: ErrorCode, detail: str) -> (ConnState, Vec<Action>) {
+    let acts = Vec.new<Action>()
+    if s.phase == Phase.Closing { return (s, acts) }
+    let st = s
+    st.phase = .Closing
+    st.close_reason = detail.clone()
+    acts.push(Action.Send(Message.Error { v: VERSION, code: code.to_u64(), detail: detail.clone() }))
+    acts.push(Action.Close)
+    (st, acts)
+}
+
+/// Bot initial move: draws `nonce_b`, sends HELLO, and moves to `AwaitAuth`.
+/// On a server state (or any non-initial state) returns the state unchanged with no actions.
+pub fn start(move state: ConnState) -> (ConnState, Vec<Action>) {
+    let acts = Vec.new<Action>()
+    if state.role != Role.Bot || state.phase != Phase.AwaitHello { return (state, acts) }
+    let s = state
+    let nonce_b = next_nonce(mut s)
+    s.nonce_b = nonce_b.clone()
+    s.phase = .AwaitAuth
+    let me = s.me.clone()
+    acts.push(Action.Send(Message.Hello { v: VERSION, id: me.id, host: me.host, os: me.os, arch: me.arch, pid: me.pid, nonce_b }))
+    (s, acts)
+}
+
+/// Graceful close initiated locally: emits `Bye` then `Close`, and enters `Closing`.
+pub fn close(move state: ConnState, reason: str) -> (ConnState, Vec<Action>) {
+    let acts = Vec.new<Action>()
+    if state.phase == Phase.Closing { return (state, acts) }
+    let s = state
+    s.phase = .Closing
+    s.close_reason = reason.clone()
+    acts.push(Action.Send(Message.Bye { v: VERSION, reason: reason.clone() }))
+    acts.push(Action.Close)
+    (s, acts)
+}
+
+/// The pure session state machine: `(state, msg) -> (new_state, actions)`.
+///
+/// Handles handshake (HELLO/CHALLENGE/AUTH/AUTH_OK/AUTH_FAIL), heartbeat (PING/PONG),
+/// task/result delivery, error/bye handling, and routes transfer-plane messages to
+/// `Action.Xfer`. Never performs I/O.
+pub fn step(move state: ConnState, move msg: Message) -> (ConnState, Vec<Action>) {
+    if state.phase == Phase.Closing { return (state, Vec.new<Action>()) }
+    let v = msg.version()
+    if v != VERSION {
+        return fail_step(move state, .UnsupportedVersion, "unsupported protocol version $v")
+    }
+    let ph = state.phase
+    match ph {
+        .AwaitHello => step_await_hello(move state, move msg),
+        .AwaitAuth => step_await_auth(move state, move msg),
+        .Ready => step_ready(move state, move msg),
+        .Closing => (state, Vec.new<Action>()),
+    }
+}
+
+priv fn step_await_hello(move s: ConnState, move msg: Message) -> (ConnState, Vec<Action>) {
+    let role = s.role
+    match role {
+        .Server => match move msg {
+            .Hello { id, host, os, arch, pid, nonce_b, .. } => {
+                if !valid_identity(id, host, os, arch) {
+                    return fail_step(move s, .ProtocolViolation, "malformed hello identity")
+                }
+                if !is_hex_len(nonce_b, NONCE_HEX_LEN) {
+                    return fail_step(move s, .ProtocolViolation, "malformed hello nonce")
+                }
+                let norm_b = normalize_hex(nonce_b) ?? ""
+                let st = s
+                let nonce_s = next_nonce(mut st)
+                st.peer = Option.Some(Identity { id, host, os, arch, pid })
+                st.nonce_b = norm_b
+                st.nonce_s = nonce_s.clone()
+                st.phase = .AwaitAuth
+                let acts = Vec.new<Action>()
+                acts.push(Action.Send(Message.Challenge { v: VERSION, nonce_s }))
+                (st, acts)
+            }
+            _ => fail_step(move s, .UnexpectedMessage, "expected hello"),
+        },
+        .Bot => fail_step(move s, .UnexpectedMessage, "bot must send hello first"),
+    }
+}
+
+priv fn step_await_auth(move s: ConnState, move msg: Message) -> (ConnState, Vec<Action>) {
+    let role = s.role
+    match role {
+        .Server => {
+            let st = s
+            match move msg {
+                .Auth { mac, .. } => {
+                    let peer = peer_of(st)
+                    if peer.id.len() == 0u64 {
+                        return fail_step(move st, .UnexpectedMessage, "auth without hello")
+                    }
+                    let mat = handshake_material(st.psk.view_of(), peer.id, peer.host, peer.os, peer.arch, peer.pid, st.nonce_b, st.nonce_s)
+                    let ok = verify_mac(st.psk.view_of(), LABEL_AUTH, mat.transcript, mac)
+                    if ok {
+                        st.session = Option.Some(Session { id: mat.session_id.clone(), k_c2s: mat.k_c2s.clone(), k_s2c: mat.k_s2c.clone() })
+                        st.phase = .Ready
+                        let acts = Vec.new<Action>()
+                        acts.push(Action.Send(Message.AuthOk { v: VERSION, session_id: mat.session_id, server_mac: mat.server_mac }))
+                        return (st, acts)
+                    }
+                    st.failures += 1u64
+                    let left = if st.failures >= MAX_AUTH_FAILURES { 0u64 } else { MAX_AUTH_FAILURES - st.failures }
+                    let acts = Vec.new<Action>()
+                    if left == 0u64 {
+                        st.phase = .Closing
+                        st.close_reason = "auth_locked"
+                        acts.push(Action.Send(Message.AuthFail { v: VERSION, attempts_left: 0u64, reason: "authentication failed; closing" }))
+                        acts.push(Action.Send(Message.Error { v: VERSION, code: ErrorCode.AuthLocked.to_u64(), detail: "too many failed authentication attempts" }))
+                        acts.push(Action.Close)
+                        return (st, acts)
+                    }
+                    st.peer = Option.None
+                    st.nonce_b = ""
+                    st.nonce_s = ""
+                    st.phase = .AwaitHello
+                    acts.push(Action.Send(Message.AuthFail { v: VERSION, attempts_left: left, reason: "authentication failed" }))
+                    (st, acts)
+                }
+                _ => fail_step(move st, .UnexpectedMessage, "expected auth"),
+            }
+        }
+        .Bot => {
+            let st = s
+            match move msg {
+                .Challenge { nonce_s, .. } => {
+                    if st.nonce_s.len() != 0u64 {
+                        return fail_step(move st, .UnexpectedMessage, "duplicate challenge")
+                    }
+                    if !is_hex_len(nonce_s, NONCE_HEX_LEN) {
+                        return fail_step(move st, .ProtocolViolation, "malformed challenge nonce")
+                    }
+                    let norm_s = normalize_hex(nonce_s) ?? ""
+                    if norm_s == st.nonce_b {
+                        return fail_step(move st, .AuthFailed, "reflected nonce")
+                    }
+                    let me = st.me.clone()
+                    let mat = handshake_material(st.psk.view_of(), me.id, me.host, me.os, me.arch, me.pid, st.nonce_b, norm_s)
+                    st.nonce_s = norm_s
+                    let acts = Vec.new<Action>()
+                    acts.push(Action.Send(Message.Auth { v: VERSION, mac: mat.auth_mac }))
+                    (st, acts)
+                }
+                .AuthOk { session_id, server_mac, .. } => {
+                    if st.nonce_s.len() == 0u64 {
+                        return fail_step(move st, .UnexpectedMessage, "auth_ok before challenge")
+                    }
+                    let me = st.me.clone()
+                    let mat = handshake_material(st.psk.view_of(), me.id, me.host, me.os, me.arch, me.pid, st.nonce_b, st.nonce_s)
+                    let ok = session_id == mat.session_id && verify_mac(st.psk.view_of(), LABEL_SERVER_OK, mat.transcript, server_mac)
+                    if !ok {
+                        return fail_step(move st, .AuthFailed, "server authentication failed")
+                    }
+                    st.session = Option.Some(Session { id: mat.session_id, k_c2s: mat.k_c2s, k_s2c: mat.k_s2c })
+                    st.phase = .Ready
+                    (st, Vec.new<Action>())
+                }
+                .AuthFail { reason, .. } => {
+                    st.phase = .Closing
+                    st.close_reason = reason
+                    let acts = Vec.new<Action>()
+                    acts.push(Action.Close)
+                    (st, acts)
+                }
+                _ => fail_step(move st, .UnexpectedMessage, "expected challenge or auth_ok"),
+            }
+        }
+    }
+}
+
+priv fn step_ready(move s: ConnState, move msg: Message) -> (ConnState, Vec<Action>) {
+    let st = s
+    let acts = Vec.new<Action>()
+    if is_xfer_message(msg) {
+        acts.push(Action.Xfer(msg))
+        return (st, acts)
+    }
+    let role = st.role
+    match move msg {
+        .Ping { seq, ts_ms, .. } => {
+            acts.push(Action.Send(Message.Pong { v: VERSION, seq, ts_ms }))
+            (st, acts)
+        }
+        .Pong { .. } => (st, acts),
+        .Task { task_id, op, arg, data, .. } => match role {
+            .Bot => {
+                if task_id == 0u64 || op.len() == 0u64 {
+                    return fail_step(move st, .ProtocolViolation, "malformed task")
+                }
+                acts.push(Action.DeliverTask(Task { task_id, op, arg, data }))
+                (st, acts)
+            }
+            .Server => fail_step(move st, .ProtocolViolation, "task sent to server"),
+        },
+        .Result { task_id, ok, output, data, .. } => match role {
+            .Server => {
+                if task_id == 0u64 {
+                    return fail_step(move st, .ProtocolViolation, "malformed result")
+                }
+                acts.push(Action.DeliverResult(TaskResult { task_id, ok, output, data }))
+                (st, acts)
+            }
+            .Bot => fail_step(move st, .ProtocolViolation, "result sent to bot"),
+        },
+        .Error { code, detail, .. } => {
+            if error_code_is_fatal(code) {
+                st.phase = .Closing
+                st.close_reason = detail
+                acts.push(Action.Close)
+            }
+            (st, acts)
+        }
+        .Bye { reason, .. } => {
+            st.phase = .Closing
+            st.close_reason = reason
+            acts.push(Action.Close)
+            (st, acts)
+        }
+        _ => fail_step(move st, .UnexpectedMessage, "handshake message after ready"),
+    }
+}
+
+/// Convenience: decode one line (no LF) into a `Message` and run `step`. A framing failure
+/// becomes `Error` + `Close` (unless the state is already `Closing`).
+pub fn ingest_line(move state: ConnState, line: str) -> (ConnState, Vec<Action>) {
+    let decoded: Result<Message, FrameError> = try { decode_frame(line)? }
+    match move decoded {
+        .Ok(msg) => step(move state, move msg),
+        .Err(err) => fail_frame(move state, err),
+    }
+}
+
+priv fn fail_frame(move state: ConnState, err: FrameError) -> (ConnState, Vec<Action>) {
+    match err {
+        .Empty => fail_step(move state, .BadFrame, "empty frame"),
+        .TooLarge { size } => fail_step(move state, .FrameTooLarge, "frame exceeds $MAX_FRAME bytes ($size observed)"),
+        .BadUtf8 => fail_step(move state, .BadFrame, "frame is not valid UTF-8"),
+        .BadJson { at, detail } => fail_step(move state, .BadFrame, "malformed frame at byte $at: $detail"),
+        .BadVersion { found } => fail_step(move state, .UnsupportedVersion, "unsupported protocol version $found"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chunked file transfer: sender
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, Copy)
+pub enum XferKind {
+    Put,
+    Get,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutPhase {
+    /// Send the BEGIN frame next.
+    Begin,
+    /// Send the CHUNK at `offset` next (or END when `offset == total_size`).
+    Ready,
+    /// A CHUNK is in flight; waiting for its `XferAck`.
+    AwaitChunk,
+    /// END is in flight; waiting for its `XferAck`.
+    AwaitEnd,
+    /// Final ack received; transfer verified by the receiver.
+    Done,
+    /// Receiver rejected the transfer terminally or acked an impossible offset.
+    Failed,
+}
+
+/// Stop-and-wait sender state for one chunked transfer (PUT or GET direction).
+///
+/// Call `poll` for the next frame to send; feed every `XferAck` for this transfer to `on_ack`.
+/// Only one frame is in flight at a time; a rejected chunk ack (`ok == false` with
+/// `next_offset == offset`) puts the sender back in `Ready` to retransmit it.
+pub struct OutXfer {
+    kind: XferKind,
+    xfer_id: str,
+    task_id: u64,
+    path: str,
+    data: Vec<u8>,
+    digest_alg: str,
+    offset: u64,
+    phase: OutPhase,
+    in_flight_off: u64,
+    in_flight_len: u64,
+    fail_code: u64,
+    acks: u64,
+}
+
+/// Constructs a sender for either direction; `.None` if the metadata violates the limits.
+pub fn OutXfer.new(kind: XferKind, xfer_id: str, task_id: u64, path: str, move data: Vec<u8>, digest_alg: str) -> Option<OutXfer> {
+    if !valid_xfer_id(xfer_id) || !valid_path(path) || task_id == 0u64 || !is_digest_alg(digest_alg) { return Option.None }
+    if data.len() > MAX_TRANSFER { return Option.None }
+    Option.Some(OutXfer {
+        kind,
+        xfer_id: xfer_id.clone(),
+        task_id,
+        path: path.clone(),
+        data,
+        digest_alg: digest_alg.clone(),
+        offset: 0u64,
+        phase: .Begin,
+        in_flight_off: 0u64,
+        in_flight_len: 0u64,
+        fail_code: CODE_OK,
+        acks: 0u64,
+    })
+}
+
+pub fn OutXfer.new_put(xfer_id: str, task_id: u64, path: str, move data: Vec<u8>, digest_alg: str) -> Option<OutXfer> {
+    OutXfer.new(.Put, xfer_id, task_id, path, move data, digest_alg)
+}
+
+pub fn OutXfer.new_get(xfer_id: str, task_id: u64, path: str, move data: Vec<u8>, digest_alg: str) -> Option<OutXfer> {
+    OutXfer.new(.Get, xfer_id, task_id, path, move data, digest_alg)
+}
+
+pub fn OutXfer.phase(s: OutXfer) -> OutPhase { s.phase }
+pub fn OutXfer.offset(s: OutXfer) -> u64 { s.offset }
+pub fn OutXfer.fail_code(s: OutXfer) -> u64 { s.fail_code }
+pub fn OutXfer.acks(s: OutXfer) -> u64 { s.acks }
+pub fn OutXfer.xfer_id(s: OutXfer) -> str { s.xfer_id.clone() }
+pub fn OutXfer.is_done(s: OutXfer) -> bool { s.phase == OutPhase.Done }
+pub fn OutXfer.is_failed(s: OutXfer) -> bool { s.phase == OutPhase.Failed }
+
+/// Next frame to send: BEGIN, then each CHUNK in order, then END; `.None` while waiting for an
+/// ack or after `Done`/`Failed`.
+pub fn OutXfer.poll(move s: OutXfer) -> (OutXfer, Option<Message>) {
+    let st = s
+    match st.phase {
+        .Begin => {
+            let total = st.data.len()
+            let begin = match st.kind {
+                .Put => Message.PutBegin { v: VERSION, xfer_id: st.xfer_id.clone(), task_id: st.task_id, path: st.path.clone(), total_size: total, digest_alg: st.digest_alg.clone() },
+                .Get => Message.GetBegin { v: VERSION, xfer_id: st.xfer_id.clone(), task_id: st.task_id, path: st.path.clone(), total_size: total, digest_alg: st.digest_alg.clone() },
+            }
+            st.phase = .Ready
+            (st, Option.Some(begin))
+        }
+        .Ready => {
+            let total = st.data.len()
+            if st.offset >= total {
+                let digest = digest_hex(st.digest_alg, st.data.view_of()) ?? ""
+                let fin = match st.kind {
+                    .Put => Message.PutEnd { v: VERSION, xfer_id: st.xfer_id.clone(), digest },
+                    .Get => Message.GetEnd { v: VERSION, xfer_id: st.xfer_id.clone(), digest },
+                }
+                st.phase = .AwaitEnd
+                st.in_flight_off = st.offset
+                st.in_flight_len = 0u64
+                (st, Option.Some(fin))
+            } else {
+                let left = total - st.offset
+                let n = if left > MAX_CHUNK { MAX_CHUNK } else { left }
+                let raw = st.data.slice(st.offset, st.offset + n)
+                let hex = std.enc.hex_str(raw.view_of())
+                let msg = match st.kind {
+                    .Put => Message.PutChunk { v: VERSION, xfer_id: st.xfer_id.clone(), offset: st.offset, data: hex },
+                    .Get => Message.GetChunk { v: VERSION, xfer_id: st.xfer_id.clone(), offset: st.offset, data: hex },
+                }
+                st.in_flight_off = st.offset
+                st.in_flight_len = n
+                st.phase = .AwaitChunk
+                (st, Option.Some(msg))
+            }
+        }
+        _ => (st, Option.None),
+    }
+}
+
+/// Applies an `XferAck` (foreign messages and stale acks are ignored).
+pub fn OutXfer.on_ack(move s: OutXfer, ack: Message) -> OutXfer {
+    let st = s
+    let (xid, ok, is_final, next, code) = match ack {
+        .XferAck { xfer_id, ok, final, next_offset, code, .. } => (xfer_id.clone(), ok, final, next_offset, code),
+        _ => return st,
+    }
+    if xid != st.xfer_id { return st }
+    let ph = st.phase
+    match ph {
+        .AwaitChunk => {
+            // Only non-final acks answer a CHUNK; stale/duplicate END acks are ignored.
+            if !is_final {
+                if ok {
+                    if st.in_flight_len > 0u64 && next == st.in_flight_off + st.in_flight_len {
+                        st.offset = next
+                        st.in_flight_len = 0u64
+                        st.acks += 1u64
+                        st.phase = .Ready
+                    } else if next == st.offset {
+                        // Duplicate or early ack (for example the BEGIN ack): ignore, keep waiting.
+                    } else {
+                        st.phase = .Failed
+                        st.fail_code = ErrorCode.InternalError.to_u64()
+                    }
+                } else {
+                    st.fail_code = code
+                    if next == st.offset {
+                        st.in_flight_len = 0u64
+                        st.phase = .Ready
+                    } else {
+                        st.phase = .Failed
+                    }
+                }
+            }
+        }
+        .AwaitEnd => {
+            // Only the final ack answers END; chunk/begin acks echoed late are ignored.
+            if is_final {
+                if ok {
+                    st.acks += 1u64
+                    st.phase = .Done
+                } else {
+                    st.fail_code = code
+                    st.phase = .Failed
+                }
+            }
+        }
+        _ => {}
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chunked file transfer: receiver
+// ---------------------------------------------------------------------------------------------
+
+pub struct InXfer {
+    kind: XferKind,
+    xfer_id: str,
+    task_id: u64,
+    path: str,
+    total_size: u64,
+    digest_alg: str,
+    buf: Vec<u8>,
+    next_offset: u64,
+}
+
+/// A fully received and digest-verified file.
+pub struct CompletedXfer {
+    pub kind: XferKind,
+    pub xfer_id: str,
+    pub task_id: u64,
+    pub path: str,
+    pub data: Vec<u8>,
+    pub digest_alg: str,
+    pub digest: str,
+}
+
+/// What `XferReceiver.handle` produced: an ack frame to send, a completed file, or a terminal error.
+pub struct XferOutcome {
+    pub ack: Option<Message>,
+    pub done: Option<CompletedXfer>,
+    pub error: Option<ErrorCode>,
+}
+
+priv fn no_outcome() -> XferOutcome {
+    XferOutcome { ack: Option.None, done: Option.None, error: Option.None }
+}
+
+priv fn outcome_ack(ack: Message, error: Option<ErrorCode>) -> XferOutcome {
+    XferOutcome { ack: Option.Some(ack.clone()), done: Option.None, error }
+}
+
+priv fn outcome_ok(ack: Message) -> XferOutcome {
+    XferOutcome { ack: Option.Some(ack.clone()), done: Option.None, error: Option.None }
+}
+
+priv fn ack_ok(xfer_id: str, next_offset: u64) -> Message {
+    Message.XferAck { v: VERSION, xfer_id: xfer_id.clone(), ok: true, final: false, next_offset, code: CODE_OK, detail: "ok" }
+}
+
+priv fn ack_ok_final(xfer_id: str, next_offset: u64) -> Message {
+    Message.XferAck { v: VERSION, xfer_id: xfer_id.clone(), ok: true, final: true, next_offset, code: CODE_OK, detail: "complete" }
+}
+
+priv fn ack_err(xfer_id: str, next_offset: u64, code: ErrorCode, detail: str) -> Message {
+    Message.XferAck { v: VERSION, xfer_id: xfer_id.clone(), ok: false, final: false, next_offset, code: code.to_u64(), detail: detail.clone() }
+}
+
+priv fn ack_err_final(xfer_id: str, next_offset: u64, code: ErrorCode, detail: str) -> Message {
+    Message.XferAck { v: VERSION, xfer_id: xfer_id.clone(), ok: false, final: true, next_offset, code: code.to_u64(), detail: detail.clone() }
+}
+
+/// Pure reassembly state machine for inbound PUT and GET transfers.
+///
+/// Sequential per transfer: the receiver only accepts the chunk at `next_offset`. A rejected
+/// chunk (duplicate, out-of-order, too large, bad hex) leaves the transfer state unchanged and
+/// returns an `XferAck { ok: false, next_offset }` with the offset still expected. BEGIN, every
+/// accepted CHUNK, and END each produce exactly one ack. END verifies the whole-file digest with
+/// the algorithm named in BEGIN and either completes the transfer (removing it) or drops it with
+/// `DigestMismatch`.
+pub struct XferReceiver {
+    active: Vec<InXfer>,
+}
+
+pub fn XferReceiver.new() -> XferReceiver {
+    XferReceiver { active: Vec.new<InXfer>() }
+}
+
+pub fn XferReceiver.active_count(r: XferReceiver) -> u64 {
+    r.active.len()
+}
+
+priv fn find_active(r: XferReceiver, xfer_id: str) -> Option<u64> {
+    for i in 0..r.active.len() {
+        if r.active[i].xfer_id == xfer_id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn rx_begin(mut rx: XferReceiver, kind: XferKind, xfer_id: str, task_id: u64, path: str, total_size: u64, digest_alg: str) -> XferOutcome {
+    if !valid_xfer_id(xfer_id) || !valid_path(path) || task_id == 0u64 || total_size > MAX_TRANSFER || !is_digest_alg(digest_alg) {
+        return outcome_ack(ack_err(xfer_id, 0u64, .BadTransferMeta, "invalid transfer metadata"), Option.Some(ErrorCode.BadTransferMeta))
+    }
+    match find_active(rx, xfer_id) {
+        .Some(i) => {
+            let next = rx.active[i].next_offset
+            return outcome_ack(ack_err(xfer_id, next, .TransferExists, "transfer id already active"), Option.Some(ErrorCode.TransferExists))
+        }
+        .None => {}
+    }
+    if rx.active.len() >= MAX_ACTIVE_XFERS {
+        return outcome_ack(ack_err(xfer_id, 0u64, .TooManyTransfers, "too many active transfers"), Option.Some(ErrorCode.TooManyTransfers))
+    }
+    let cap = if total_size < 65_536u64 { total_size } else { 65_536u64 }
+    rx.active.push(InXfer {
+        kind,
+        xfer_id: xfer_id.clone(),
+        task_id,
+        path: path.clone(),
+        total_size,
+        digest_alg: digest_alg.clone(),
+        buf: Vec.with_capacity<u8>(cap),
+        next_offset: 0u64,
+    })
+    outcome_ok(ack_ok(xfer_id, 0u64))
+}
+
+priv fn rx_chunk(mut rx: XferReceiver, kind: XferKind, xfer_id: str, offset: u64, data: str) -> XferOutcome {
+    let idx = match find_active(rx, xfer_id) {
+        .Some(i) => i,
+        .None => return outcome_ack(ack_err(xfer_id, 0u64, .TransferNotFound, "unknown transfer id"), Option.Some(ErrorCode.TransferNotFound)),
+    }
+    let cur_next = rx.active[idx].next_offset
+    if rx.active[idx].kind != kind {
+        return outcome_ack(ack_err(xfer_id, cur_next, .BadTransferKind, "chunk does not match transfer kind"), Option.Some(ErrorCode.BadTransferKind))
+    }
+    let bytes: Vec<u8> = match hex_bytes(data) {
+        .Some(b) => b,
+        .None => return outcome_ack(ack_err(xfer_id, cur_next, .BadHex, "chunk data is not valid hex"), Option.Some(ErrorCode.BadHex)),
+    }
+    let len = bytes.len()
+    if len == 0u64 || len > MAX_CHUNK {
+        return outcome_ack(ack_err(xfer_id, cur_next, .ChunkSize, "chunk length must be 1..=$MAX_CHUNK bytes"), Option.Some(ErrorCode.ChunkSize))
+    }
+    if offset < cur_next {
+        return outcome_ack(ack_err(xfer_id, cur_next, .ChunkDuplicate, "duplicate chunk at offset $offset"), Option.Some(ErrorCode.ChunkDuplicate))
+    }
+    if offset > cur_next {
+        return outcome_ack(ack_err(xfer_id, cur_next, .ChunkOutOfOrder, "chunk at offset $offset, expected $cur_next"), Option.Some(ErrorCode.ChunkOutOfOrder))
+    }
+    let total = rx.active[idx].total_size
+    if len > total - cur_next {
+        return outcome_ack(ack_err(xfer_id, cur_next, .ChunkSize, "chunk passes declared total size $total"), Option.Some(ErrorCode.ChunkSize))
+    }
+    rx.active[idx].buf.push_bytes(bytes.view_of())
+    rx.active[idx].next_offset = cur_next + len
+    outcome_ok(ack_ok(xfer_id, cur_next + len))
+}
+
+priv fn rx_end(mut rx: XferReceiver, kind: XferKind, xfer_id: str, digest: str) -> XferOutcome {
+    let idx = match find_active(rx, xfer_id) {
+        .Some(i) => i,
+        .None => return outcome_ack(ack_err_final(xfer_id, 0u64, .TransferNotFound, "unknown transfer id"), Option.Some(ErrorCode.TransferNotFound)),
+    }
+    let next = rx.active[idx].next_offset
+    if rx.active[idx].kind != kind {
+        return outcome_ack(ack_err(xfer_id, next, .BadTransferKind, "end does not match transfer kind"), Option.Some(ErrorCode.BadTransferKind))
+    }
+    // END is terminal for the transfer: it is taken out before final validation, so a rejected
+    // END (incomplete, malformed digest, or digest mismatch) never leaves state behind.
+    let taken: Result<InXfer, std.NotFound> = try { rx.active.swap_remove(idx)? }
+    let cur: InXfer = match taken {
+        .Ok(x) => x,
+        .Err(_) => return outcome_ack(ack_err_final(xfer_id, 0u64, .TransferNotFound, "unknown transfer id"), Option.Some(ErrorCode.TransferNotFound)),
+    }
+    let total = cur.total_size
+    if next != total {
+        return outcome_ack(ack_err_final(xfer_id, next, .SizeMismatch, "end at $next of $total bytes"), Option.Some(ErrorCode.SizeMismatch))
+    }
+    if !is_hex_len(digest, DIGEST_HEX_LEN) {
+        return outcome_ack(ack_err_final(xfer_id, next, .BadHex, "final digest must be $DIGEST_HEX_LEN hex chars"), Option.Some(ErrorCode.BadHex))
+    }
+    let got_hex = digest_hex(cur.digest_alg, cur.buf.view_of()) ?? ""
+    let want = hex_bytes(digest) ?? Vec.new<u8>()
+    let got = hex_bytes(got_hex) ?? Vec.new<u8>()
+    if !std.crypto.ct_eq(got.view_of(), want.view_of()) {
+        return outcome_ack(ack_err_final(xfer_id, next, .DigestMismatch, "final digest does not match content"), Option.Some(ErrorCode.DigestMismatch))
+    }
+    let norm = normalize_hex(digest) ?? ""
+    XferOutcome {
+        ack: Option.Some(ack_ok_final(xfer_id, next)),
+        done: Option.Some(CompletedXfer {
+            kind: cur.kind,
+            xfer_id: cur.xfer_id,
+            task_id: cur.task_id,
+            path: cur.path,
+            data: cur.buf,
+            digest_alg: cur.digest_alg,
+            digest: norm,
+        }),
+        error: Option.None,
+    }
+}
+
+/// Feeds one message to the reassembler. Non-transfer messages are ignored.
+pub fn XferReceiver.handle(move r: XferReceiver, move msg: Message) -> (XferReceiver, XferOutcome) {
+    let rx = r
+    let out: XferOutcome = match move msg {
+        .PutBegin { xfer_id, task_id, path, total_size, digest_alg, .. } => rx_begin(mut rx, .Put, xfer_id, task_id, path, total_size, digest_alg),
+        .PutChunk { xfer_id, offset, data, .. } => rx_chunk(mut rx, .Put, xfer_id, offset, data),
+        .PutEnd { xfer_id, digest, .. } => rx_end(mut rx, .Put, xfer_id, digest),
+        .GetBegin { xfer_id, task_id, path, total_size, digest_alg, .. } => rx_begin(mut rx, .Get, xfer_id, task_id, path, total_size, digest_alg),
+        .GetChunk { xfer_id, offset, data, .. } => rx_chunk(mut rx, .Get, xfer_id, offset, data),
+        .GetEnd { xfer_id, digest, .. } => rx_end(mut rx, .Get, xfer_id, digest),
+        _ => no_outcome(),
+    }
+    (rx, out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Heartbeat and reconnect policy
+// ---------------------------------------------------------------------------------------------
+
+/// A PING frame with the next sequence number and current send time.
+pub fn heartbeat_ping(seq: u64, now_ms: u64) -> Message {
+    Message.Ping { v: VERSION, seq, ts_ms: now_ms }
+}
+
+/// Whether a PING should be sent now (`HEARTBEAT_INTERVAL_MS` since the last frame sent).
+pub fn heartbeat_due(now_ms: u64, last_tx_ms: u64) -> bool {
+    now_ms >= last_tx_ms && now_ms - last_tx_ms >= HEARTBEAT_INTERVAL_MS
+}
+
+/// Whether the peer is dead (`HEARTBEAT_TIMEOUT_MS` since the last frame received).
+pub fn heartbeat_dead(now_ms: u64, last_rx_ms: u64) -> bool {
+    now_ms >= last_rx_ms && now_ms - last_rx_ms >= HEARTBEAT_TIMEOUT_MS
+}
+
+/// Round-trip time from a PONG that echoed `pong_ts_ms`; saturates at 0 if the clock went back.
+pub fn rtt_from_pong(now_ms: u64, pong_ts_ms: u64) -> u64 {
+    if now_ms >= pong_ts_ms { now_ms - pong_ts_ms } else { 0u64 }
+}
+
+/// Unjittered exponential backoff: `BACKOFF_BASE_MS * 2^attempt`, capped at `BACKOFF_MAX_MS`.
+pub fn backoff_base_ms(attempt: u64) -> u64 {
+    let b = BACKOFF_BASE_MS
+    let steps = if attempt > 16u64 { 16u64 } else { attempt }
+    for _ in 0..steps {
+        if b >= BACKOFF_MAX_MS { break }
+        b = b * 2u64
+    }
+    if b > BACKOFF_MAX_MS { BACKOFF_MAX_MS } else { b }
+}
+
+/// Deterministic jitter word mixing seed, attempt and clock.
+priv fn jitter_word(seed: u64, attempt: u64, now_ms: u64) -> u64 {
+    let a: u64 = seed ^ attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    let b: u64 = now_ms.wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    std.rand.splitmix_mix(a ^ b)
+}
+
+/// Reconnect policy: picks the endpoint for `attempt` (0-based) and a jittered delay.
+///
+/// - `endpoint_index = attempt % endpoints.len()`: attempt 0 hits the primary (index 0), then
+///   falls through the list in order and wraps.
+/// - `delay_ms` uses equal jitter over `[base/2, base]`, where `base = backoff_base_ms(attempt)`:
+///   `delay_ms = base/2 + splitmix_mix(mix(seed, attempt, now_ms)) % (base - base/2 + 1)`.
+///   The ranges of consecutive attempts do not overlap (attempt n+1's minimum is attempt n's
+///   maximum), the ceiling is `BACKOFF_MAX_MS`, and the result is a pure function of the inputs.
+/// - Empty `endpoints` returns `(0, 0)`; callers must check the list first (see
+///   `next_reconnect`).
+pub fn choose_next_endpoint(endpoints: [str], attempt: u64, now_ms: u64, seed: u64) -> (u64, u64) {
+    let n = endpoints.len()
+    if n == 0u64 { return (0u64, 0u64) }
+    let idx = attempt % n
+    let base = backoff_base_ms(attempt)
+    let low = base / 2u64
+    let span = base - low + 1u64
+    let delay = low + (jitter_word(seed, attempt, now_ms) % span)
+    (idx, delay)
+}
+
+/// Resolved reconnect target for the transport to dial after sleeping `delay_ms`.
+@derive(std.Eq, std.Show)
+pub struct ReconnectTarget {
+    pub endpoint: str,
+    pub index: u64,
+    pub delay_ms: u64,
+    pub next_attempt: u64,
+}
+
+/// `choose_next_endpoint` with the endpoint string resolved; `.None` when `endpoints` is empty.
+pub fn next_reconnect(endpoints: [str], attempt: u64, now_ms: u64, seed: u64) -> Option<ReconnectTarget> {
+    if endpoints.len() == 0u64 { return Option.None }
+    let (idx, delay) = choose_next_endpoint(endpoints, attempt, now_ms, seed)
+    let next_attempt = if attempt == std.u64.MAX { attempt } else { attempt + 1u64 }
+    Option.Some(ReconnectTarget { endpoint: endpoints[idx].clone(), index: idx, delay_ms: delay, next_attempt })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entropy helpers (the only functions needing a service)
+// ---------------------------------------------------------------------------------------------
+
+/// 32 random bytes from the OS for a connection's `nonce_seed_hex`, as 64 hex chars.
+pub fn random_seed_hex() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let b: Vec<u8> = std.sys.Random.bytes(SEED_BYTES)?
+    std.enc.hex_str(b.view_of())
+}
+
+/// 32 random bytes from the OS for a fresh PSK, as 64 hex chars.
+pub fn new_psk_hex() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let b: Vec<u8> = std.sys.Random.bytes(32u64)?
+    std.enc.hex_str(b.view_of())
+}
+
+/// 8 random bytes from the OS as 16 lowercase hex chars, for a transfer id.
+pub fn new_xfer_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let b: Vec<u8> = std.sys.Random.bytes(8u64)?
+    std.enc.hex_str(b.view_of())
+}
+
+/// Deterministic transfer id (16 lowercase hex chars) derived from `seed`, for tests and
+/// counter-style allocation: first 8 bytes of HMAC-SHA256("bloodnet-v2 xfer-id", decimal seed).
+pub fn xfer_id_from(seed: u64) -> str {
+    let n = ""
+    std.text.push_u64(mut n, seed)
+    let key = std.bytes.of_str("bloodnet-v2 xfer-id")
+    let data = std.bytes.of_str(n)
+    let tag: [u8; 32] = std.crypto.hmac_sha256(key.view_of(), data.view_of())
+    std.enc.hex_str(tag[0..8])
+}

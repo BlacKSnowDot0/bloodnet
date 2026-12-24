@@ -1,0 +1,416 @@
+namespace rediskill;
+
+/// A decoded RESP2 reply.
+///   +OK\r\n          -> Simple("OK")
+///   -ERR ...\r\n     -> Error("ERR ...")
+///   :123\r\n         -> Integer(123)
+///   $n\r\n<bytes>\r\n -> Bulk(Some(bytes))   ($-1 -> Bulk(None))
+///   *n\r\n...        -> Array(Some(items))  (*-1 -> Array(None))
+pub enum RespValue {
+    Simple(str),
+    Error(str),
+    Integer(i64),
+    Bulk(Option<Vec<u8>>),
+    Array(Option<Vec<RespValue>>),
+}
+
+/// Failure surface of the RESP2 client. `Incomplete` is the incremental parser's
+/// "need more bytes" signal; it never escapes `RedisConn.read_reply`.
+pub enum RedisError {
+    Connect { addr: str, detail: str },
+    Io { op: str, detail: str },
+    Protocol { detail: str },
+    Reply { command: str, detail: str },
+    Incomplete,
+}
+
+impl std.Show for RedisError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            RedisError.Connect { addr, detail } => {
+                s.push("connect ")
+                s.push(addr)
+                s.push(": ")
+                s.push(detail)
+            },
+            RedisError.Io { op, detail } => {
+                s.push("io ")
+                s.push(op)
+                s.push(": ")
+                s.push(detail)
+            },
+            RedisError.Protocol { detail } => {
+                s.push("protocol: ")
+                s.push(detail)
+            },
+            RedisError.Reply { command, detail } => {
+                s.push(command)
+                s.push(": ")
+                s.push(detail)
+            },
+            RedisError.Incomplete => s.push("incomplete RESP frame"),
+        }
+    }
+}
+
+pub const MAX_BULK_LEN: u64 = 67_108_864u64
+pub const MAX_ARRAY_LEN: u64 = 1_048_576u64
+pub const MAX_DEPTH: u64 = 32u64
+
+/// One argument of a Redis command: UTF-8 text or arbitrary bytes.
+pub enum CommandArg {
+    Text(str),
+    Raw(Vec<u8>),
+}
+
+/// Encodes one RESP2 command: `*<n>\r\n` followed by `$<len>\r\n<arg>\r\n` per argument.
+pub fn encode_command(move args: Vec<CommandArg>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("*")
+    b.push_u64(args.len())
+    b.push_str("\r\n")
+    for a in move args {
+        match a {
+            CommandArg.Text(s) => {
+                b.push_str("$")
+                b.push_u64(s.len())
+                b.push_str("\r\n")
+                b.push_str(s)
+                b.push_str("\r\n")
+            },
+            CommandArg.Raw(bytes) => {
+                b.push_str("$")
+                b.push_u64(bytes.len())
+                b.push_str("\r\n")
+                b.push_bytes(bytes)
+                b.push_str("\r\n")
+            },
+        }
+    }
+    b.into_vec()
+}
+
+/// Encodes a text-only command from a slice of arguments, e.g. `encode_command_text(["PING"])`.
+pub fn encode_command_text(parts: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("*")
+    b.push_u64(parts.len())
+    b.push_str("\r\n")
+    for p in parts {
+        b.push_str("$")
+        b.push_u64(p.len())
+        b.push_str("\r\n")
+        b.push_str(p)
+        b.push_str("\r\n")
+    }
+    b.into_vec()
+}
+
+priv fn protocol_error(detail: str) -> RedisError {
+    RedisError.Protocol { detail: detail.clone() }
+}
+
+priv fn header_text(data: [u8], from: u64, to: u64) -> str fails { RedisError } {
+    if from > to || to > data.len() {
+        fail protocol_error("truncated RESP header")
+    }
+    try { std.text.from_utf8_slice(data[from..to])? } catch {
+        std.Malformed { .. } => fail protocol_error("non-UTF-8 RESP header"),
+    }
+}
+
+/// Finds the CRLF terminating the line starting at `from`; returns
+/// `(content_end, next_start)` where content is `from..content_end` (CR excluded).
+fn line_bounds(data: [u8], from: u64) -> (u64, u64) fails { RedisError } {
+    let lf: Option<u64> = .None
+    for i in from..data.len() {
+        if data[i] == 10u8 {
+            lf = .Some(i)
+            break
+        }
+    }
+    let .Some(lf_at) = lf else { fail RedisError.Incomplete }
+    if lf_at == from || data[lf_at - 1u64] != 13u8 {
+        fail protocol_error("RESP line is not CRLF-terminated")
+    }
+    (lf_at - 1u64, lf_at + 1u64)
+}
+
+priv fn parse_i64_header(raw: str) -> i64 fails { RedisError } {
+    try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } => fail protocol_error("bad RESP integer"),
+        std.Overflow { .. } => fail protocol_error("RESP integer out of range"),
+    }
+}
+
+/// Incrementally parses one RESP2 value from `data[from..]`.
+/// Returns `(value, next_offset)`; fails `RedisError.Incomplete` when more bytes are needed.
+pub fn parse_value_at(data: [u8], from: u64, depth: u64) -> (RespValue, u64) fails { RedisError } {
+    if depth > MAX_DEPTH {
+        fail protocol_error("RESP nesting exceeds $MAX_DEPTH")
+    }
+    if from >= data.len() {
+        fail RedisError.Incomplete
+    }
+    let (content_end, next) = line_bounds(data, from)?
+    if content_end == from {
+        fail protocol_error("empty RESP line")
+    }
+    let kind = data[from]
+    match kind {
+        43u8 => {
+            let s = header_text(data, from + 1u64, content_end)?
+            (RespValue.Simple(s), next)
+        },
+        45u8 => {
+            let s = header_text(data, from + 1u64, content_end)?
+            (RespValue.Error(s), next)
+        },
+        58u8 => {
+            let raw = header_text(data, from + 1u64, content_end)?
+            (RespValue.Integer(parse_i64_header(raw)?), next)
+        },
+        36u8 => {
+            let raw = header_text(data, from + 1u64, content_end)?
+            let n = parse_i64_header(raw)?
+            if n < 0i64 {
+                if n == -1i64 {
+                    (RespValue.Bulk(.None), next)
+                } else {
+                    fail protocol_error("invalid bulk length $n")
+                }
+            } else {
+                let len = n.to_u64()
+                if len > MAX_BULK_LEN {
+                    fail protocol_error("bulk length $len exceeds $MAX_BULK_LEN")
+                }
+                let data_start = next
+                let data_end = data_start + len
+                let after = data_end + 2u64
+                if after > data.len() {
+                    fail RedisError.Incomplete
+                }
+                if data[data_end] != 13u8 || data[after - 1u64] != 10u8 {
+                    fail protocol_error("bulk payload is not CRLF-terminated")
+                }
+                let vb = std.bytes.Bytes.with_capacity(len)
+                vb.push_bytes(data[data_start..data_end])
+                (RespValue.Bulk(.Some(vb.into_vec())), after)
+            }
+        },
+        42u8 => {
+            let raw = header_text(data, from + 1u64, content_end)?
+            let n = parse_i64_header(raw)?
+            if n < 0i64 {
+                if n == -1i64 {
+                    (RespValue.Array(.None), next)
+                } else {
+                    fail protocol_error("invalid array length $n")
+                }
+            } else {
+                let count = n.to_u64()
+                if count > MAX_ARRAY_LEN {
+                    fail protocol_error("array length $count exceeds $MAX_ARRAY_LEN")
+                }
+                let items = Vec.new<RespValue>()
+                let off = next
+                for _ in 0..count {
+                    let item = parse_value_at(data, off, depth + 1u64)?
+                    items.push(item.0)
+                    off = item.1
+                }
+                (RespValue.Array(.Some(items)), off)
+            }
+        },
+        _ => fail protocol_error("unknown RESP type byte $kind"),
+    }
+}
+
+/// Decodes UTF-8 bytes as text when valid, otherwise returns `None`.
+pub fn bytes_to_text(b: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(b)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Text of a Simple or Bulk reply; `None` for errors, nils, integers and arrays.
+pub fn reply_text(v: RespValue) -> Option<str> {
+    match v {
+        .Simple(s) => .Some(s.clone()),
+        .Bulk(.Some(b)) => bytes_to_text(b),
+        _ => .None,
+    }
+}
+
+/// Error text of an Error reply; `None` for any non-error reply.
+pub fn reply_error_text(v: RespValue) -> Option<str> {
+    match v {
+        .Error(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Byte-exact rendering for text, or `hex:<hex>` for non-UTF-8 binary.
+pub fn reply_bytes_text(b: [u8]) -> str {
+    match bytes_to_text(b) {
+        .Some(s) => s,
+        .None => "hex:${std.enc.hex_str(b)}",
+    }
+}
+
+/// Human-readable form of any RESP2 reply (CLI output and test assertions).
+pub fn format_reply(v: RespValue) -> str {
+    match v {
+        .Simple(s) => s.clone(),
+        .Error(s) => "-$s",
+        .Integer(n) => "$n",
+        .Bulk(.None) => "(nil)".clone(),
+        .Bulk(.Some(b)) => reply_bytes_text(b),
+        .Array(.None) => "(nil array)".clone(),
+        .Array(.Some(items)) => {
+            let s = "["
+            for i in 0..items.len() {
+                if i > 0u64 {
+                    s.push(", ")
+                }
+                s.push(format_reply(items[i].clone()))
+            }
+            s.push("]")
+            s
+        },
+    }
+}
+
+/// Buffered RESP2 connection over one blocking TCP socket.
+/// Owns the descriptor; `RedisConn.close` consumes the connection.
+pub struct RedisConn {
+    fd: std.os.Fd,
+    buf: std.bytes.Bytes,
+    pos: u64,
+    host: str,
+    port: u16,
+}
+
+priv fn resolve_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { RedisError } {
+    let endpoint = if host.contains(":") && !host.starts_with("[") {
+        "[$host]:$port"
+    } else {
+        "$host:$port"
+    }
+    let direct: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse(endpoint.clone())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if direct is .Some(a) {
+        let one = Vec.new<std.sys.SocketAddr>()
+        one.push(a)
+        return one
+    }
+    let resolved: Vec<str> = try { std.sys.Dns.resolve(host)? } catch {
+        e => fail RedisError.Connect { addr: endpoint.clone(), detail: "$e" },
+    }
+    if resolved.len() == 0u64 {
+        fail RedisError.Connect { addr: endpoint.clone(), detail: "DNS returned no addresses".clone() }
+    }
+    let out = Vec.new<std.sys.SocketAddr>()
+    for ip in resolved {
+        let parsed: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.SocketAddr.parse_ip(ip.clone(), port)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if parsed is .Some(a) {
+            out.push(a)
+        }
+    }
+    if out.len() == 0u64 {
+        fail RedisError.Connect { addr: endpoint, detail: "resolver returned no usable addresses".clone() }
+    }
+    out
+}
+
+/// Dials `host:port` (IP literal, bracketed IPv6, or a DNS name; all resolved addresses are
+/// tried in order until one accepts) and returns a fresh connection.
+pub fn RedisConn.connect(host: str, port: u16) -> RedisConn needs { std.sys.Net, std.sys.Dns } fails { RedisError } {
+    let addrs = resolve_addrs(host, port)?
+    let last_addr = "".clone()
+    let last_detail = "".clone()
+    for i in 0..addrs.len() {
+        let addr = addrs[i]
+        let fd: std.os.Fd = try {
+            std.sys.Net.connect(addr, Option.None)?
+        } catch {
+            e => {
+                last_addr = std.sys.SocketAddr.text(addr)
+                last_detail = "$e"
+                continue
+            },
+        }
+        return RedisConn { fd, buf: std.bytes.Bytes.new(), pos: 0u64, host: host.clone(), port }
+    }
+    fail RedisError.Connect { addr: last_addr, detail: last_detail }
+}
+
+/// Closes the socket (quietly). Consumes the connection.
+pub fn RedisConn.close(move c: RedisConn) needs { std.sys.Net } {
+    let RedisConn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Appends at least one read from the socket to the receive buffer.
+fn RedisConn.fill(mut c: RedisConn) -> () needs { std.sys.Net } fails { RedisError } {
+    let n: u64 = try { std.sys.Net.recv_upto(c.fd, mut c.buf, 16384u64)? } catch {
+        e => fail RedisError.Io { op: "recv".clone(), detail: "$e" },
+    }
+    if n == 0u64 {
+        fail protocol_error("connection closed by peer")
+    }
+}
+
+/// Reads and decodes one complete RESP2 reply, refilling the buffer as needed.
+pub fn RedisConn.read_reply(mut c: RedisConn) -> RespValue needs { std.sys.Net } fails { RedisError } {
+    loop {
+        let parsed: Option<(RespValue, u64)> = try {
+            .Some(parse_value_at(c.buf.view_of(), c.pos, 0u64)?)
+        } catch {
+            RedisError.Incomplete => .None,
+            _ => ?,
+        }
+        if parsed is .Some(p) {
+            c.pos = p.1
+            if c.pos == c.buf.len() || c.pos >= 65536u64 {
+                c.buf.consume(c.pos)
+                c.pos = 0u64
+            }
+            return p.0
+        }
+        c.fill()?
+    }
+}
+
+/// Writes one already-encoded RESP frame and reads its reply.
+pub fn RedisConn.request(mut c: RedisConn, payload: Vec<u8>) -> RespValue needs { std.sys.Net } fails { RedisError } {
+    try { std.sys.Net.send(c.fd, payload)? } catch {
+        e => fail RedisError.Io { op: "send".clone(), detail: "$e" },
+    }
+    c.read_reply()?
+}
+
+/// Sends one command with text arguments and reads its reply.
+pub fn RedisConn.command(mut c: RedisConn, parts: [str]) -> RespValue needs { std.sys.Net } fails { RedisError } {
+    let payload = encode_command_text(parts)
+    c.request(payload)?
+}
+
+/// Sends `SET key value` where `value` is arbitrary binary data.
+pub fn RedisConn.set_raw(mut c: RedisConn, key: str, value: [u8]) -> RespValue needs { std.sys.Net } fails { RedisError } {
+    let args = Vec.new<CommandArg>()
+    args.push(CommandArg.Text("SET".clone()))
+    args.push(CommandArg.Text(key.clone()))
+    let vb = std.bytes.Bytes.with_capacity(value.len())
+    vb.push_bytes(value)
+    args.push(CommandArg.Raw(vb.into_vec()))
+    let payload = encode_command(move args)
+    c.request(payload)?
+}

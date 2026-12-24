@@ -1,0 +1,355 @@
+namespace attack;
+
+/// DNS RR type codes used by the amplification builders.
+pub const DNS_TYPE_TXT: u16 = 16u16
+pub const DNS_TYPE_ANY: u16 = 255u16
+pub const DNS_CLASS_IN: u16 = 1u16
+pub const DNS_FLAG_RD: u16 = 0x0100u16
+pub const DNS_TYPE_OPT: u16 = 41u16
+/// EDNS0 COOKIE option code (RFC 7873).
+pub const EDNS_OPTION_COOKIE: u16 = 10u16
+/// Advertised UDP payload size in the OPT record of the default query.
+pub const DEFAULT_EDNS_UDP_SIZE: u16 = 1232u16
+/// Deterministic 8-byte client cookie used by the default DNS query builder.
+pub const DEFAULT_EDNS_COOKIE: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+/// Default transaction ID used by `dns_any`, `dns_txt`, and `amp_default_query`.
+pub const DEFAULT_DNS_ID: u16 = 0x1234u16
+
+/// DNS question type supported by the exact-wire builders.
+@derive(std.Eq, std.Show, Copy)
+pub enum DnsType {
+    Any,
+    Txt,
+}
+
+pub fn DnsType.code(t: DnsType) -> u16 {
+    match t {
+        .Any => DNS_TYPE_ANY,
+        .Txt => DNS_TYPE_TXT,
+    }
+}
+
+/// Supported reflection/amplification query families.
+@derive(std.Eq, std.Show, Copy)
+pub enum AmpKind {
+    DnsAny,
+    DnsTxt,
+    NtpMonlist,
+    MemcachedStats,
+    SsdpMsearch,
+}
+
+/// Parses the CLI/wire name of an amplification query family.
+pub fn amp_kind_from_name(name: str) -> Option<AmpKind> {
+    if name == "dns-any" || name == "dns_any" { return .Some(.DnsAny) }
+    if name == "dns-txt" || name == "dns_txt" { return .Some(.DnsTxt) }
+    if name == "ntp-monlist" || name == "ntp_monlist" { return .Some(.NtpMonlist) }
+    if name == "memcached-stats" || name == "memcached_stats" { return .Some(.MemcachedStats) }
+    if name == "ssdp-msearch" || name == "ssdp_msearch" { return .Some(.SsdpMsearch) }
+    .None
+}
+
+pub fn AmpKind.name(k: AmpKind) -> str {
+    match k {
+        .DnsAny => "dns-any",
+        .DnsTxt => "dns-txt",
+        .NtpMonlist => "ntp-monlist",
+        .MemcachedStats => "memcached-stats",
+        .SsdpMsearch => "ssdp-msearch",
+    }
+}
+
+/// Writes `name` into `out` as DNS wire-format QNAME (length-prefixed labels, root zero
+/// byte). A single trailing dot is accepted; consecutive/leading dots are rejected. Label
+/// lengths are UTF-8 byte counts and must be 1..=63; the encoded name must fit 255 bytes.
+priv fn push_dns_qname(mut out: std.bytes.Bytes, name: str) fails { AttackError } {
+    if name.len() == 0u64 {
+        fail .BadName { at: 0u64 }
+    }
+    let end: u64 = if name.byte(name.len() - 1u64) == 46u8 { name.len() - 1u64 } else { name.len() }
+    let start_wire: u64 = out.len()
+    if end == 0u64 {
+        out.push_byte(0u8)
+        return ()
+    }
+    let label_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= end {
+        let at_end: bool = i == end
+        let is_dot: bool = if at_end { true } else { name.byte(i) == 46u8 }
+        if is_dot {
+            let label_len: u64 = i - label_start
+            if label_len == 0u64 || label_len > 63u64 {
+                fail .BadName { at: label_start }
+            }
+            if out.len() - start_wire + 1u64 + label_len > 254u64 {
+                fail .NameTooLong
+            }
+            out.push_byte(label_len.to_u8())
+            out.push_str_range(name, label_start, label_len)
+            label_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if out.len() - start_wire + 1u64 > 255u64 {
+        fail .NameTooLong
+    }
+    out.push_byte(0u8)
+}
+
+/// Builds one DNS query with one question and one OPT (EDNS0) pseudo-RR carrying one
+/// option. Wire layout: 12-byte header (flags 0x0100 RD, QDCOUNT=1, ARCOUNT=1), QNAME,
+/// QTYPE, QCLASS=IN, OPT RR { root, type 41, class=udp_size, ttl=0, rdlen, option }.
+pub fn dns_query_edns(
+    name: str,
+    qtype: DnsType,
+    id: u16,
+    edns_udp_size: u16,
+    edns_option_code: u16,
+    edns_option_data: [u8],
+) -> Vec<u8> fails { AttackError } {
+    if edns_udp_size < 512u16 {
+        fail .BadArgument { arg: ARG_EDNS_SIZE }
+    }
+    if edns_option_data.len() > 65526u64 {
+        fail .BadArgument { arg: ARG_EDNS_SIZE }
+    }
+    let opt_rdlen: u64 = 4u64 + edns_option_data.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + name.len() + edns_option_data.len())
+    b.push_u16_be(id)
+    b.push_u16_be(DNS_FLAG_RD)
+    b.push_u16_be(1u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(1u16)
+    push_dns_qname(mut b, name)?
+    b.push_u16_be(qtype.code())
+    b.push_u16_be(DNS_CLASS_IN)
+    // OPT pseudo-RR: root name, TYPE=41, CLASS=UDP payload size, TTL=0 (ext rcode/version/flags).
+    b.push_byte(0u8)
+    b.push_u16_be(DNS_TYPE_OPT)
+    b.push_u16_be(edns_udp_size)
+    b.push_u32_be(0u32)
+    b.push_u16_be(opt_rdlen.to_u16())
+    b.push_u16_be(edns_option_code)
+    b.push_u16_be(edns_option_data.len().to_u16())
+    b.push_bytes(edns_option_data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Exact default DNS query: EDNS UDP size 1232 and a COOKIE option carrying
+/// `DEFAULT_EDNS_COOKIE` (code 10, length 8, data 01..08).
+pub fn dns_query(name: str, qtype: DnsType, id: u16) -> Vec<u8> fails { AttackError } {
+    dns_query_edns(name, qtype, id, DEFAULT_EDNS_UDP_SIZE, EDNS_OPTION_COOKIE, DEFAULT_EDNS_COOKIE)?
+}
+
+/// Default ANY query for `name` (id 0x1234, EDNS 1232 + COOKIE 0102030405060708).
+pub fn dns_any(name: str) -> Vec<u8> fails { AttackError } {
+    dns_query(name, .Any, DEFAULT_DNS_ID)?
+}
+
+/// Default TXT query for `name` (id 0x1234, EDNS 1232 + COOKIE 0102030405060708).
+pub fn dns_txt(name: str) -> Vec<u8> fails { AttackError } {
+    dns_query(name, .Txt, DEFAULT_DNS_ID)?
+}
+
+/// NTPv2 mode 7 `monlist` (`REQ_MON_GETLIST_1`, opcode 42) request from RFC 9327
+/// Appendix A / ntp-monlist: 48 bytes = 8-byte mode-7 header + mandatory 40-byte zero data
+/// area. Header bytes: `17 00 03 2a 00 00 00 00`:
+///   0x17 = VN 2 (010) + mode 7 (111); 0x00 = R/M/A=0, sequence 0;
+///   0x03 = implementation 3 (xntpd); 0x2a = request code 42 (MON_GETLIST_1);
+///   bytes 4..7 = err 0, count 0, MBZ 0, size 0.
+pub fn ntp_monlist_request() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    b.push_byte(0x17u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x03u8)
+    b.push_byte(0x2au8)
+    b.push_u32_be(0u32)
+    for _ in 0..40u64 {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Memcached ASCII protocol `stats` request: exactly `stats\r\n` (7 bytes).
+pub fn memcached_stats_request() -> Vec<u8> {
+    std.bytes.of_str("stats\r\n")
+}
+
+/// SSDP M-SEARCH request with the mandatory HOST, MAN, MX, and ST headers. `st` must be
+/// non-empty and contain no CR/LF; `mx` is 1..=120. A trailing blank line terminates the
+/// datagram. Default is MX=3 and ST=`ssdp:all`.
+pub fn ssdp_msearch_request(mx: u64, st: str) -> Vec<u8> fails { AttackError } {
+    if mx == 0u64 || mx > 120u64 {
+        fail .BadArgument { arg: ARG_MX }
+    }
+    if st.len() == 0u64 || st.len() > 128u64 {
+        fail .BadArgument { arg: ARG_ST }
+    }
+    for i in 0..st.len() {
+        let c: u8 = st.byte(i)
+        if c == 13u8 || c == 10u8 {
+            fail .BadArgument { arg: ARG_ST }
+        }
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + st.len())
+    b.push_str("M-SEARCH * HTTP/1.1\r\n")
+    b.push_str("HOST: 239.255.255.250:1900\r\n")
+    b.push_str("MAN: \"ssdp:discover\"\r\n")
+    b.push_str("MX: ")
+    b.push_u64(mx)
+    b.push_str("\r\nST: ")
+    b.push_str(st)
+    b.push_str("\r\n\r\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Default SSDP M-SEARCH (`MX: 3`, `ST: ssdp:all`, 94 bytes).
+pub fn ssdp_msearch() -> Vec<u8> fails { AttackError } {
+    ssdp_msearch_request(3u64, "ssdp:all")?
+}
+
+/// Builds the default query for `kind`; `dns_name` is ignored by non-DNS kinds.
+pub fn amp_default_query(kind: AmpKind, dns_name: str) -> Vec<u8> fails { AttackError } {
+    match kind {
+        .DnsAny => dns_any(dns_name)?,
+        .DnsTxt => dns_txt(dns_name)?,
+        .NtpMonlist => ntp_monlist_request(),
+        .MemcachedStats => memcached_stats_request(),
+        .SsdpMsearch => ssdp_msearch()?,
+    }
+}
+
+/// Result of sending one amplification query to a responder and collecting replies.
+@derive(std.Eq, std.Show, Copy)
+pub struct AmpResult {
+    pub request_bytes: u64,
+    pub response_bytes: u64,
+    pub datagrams: u64,
+    pub elapsed_ns: u64,
+}
+
+/// Reply bytes per request byte. Zero when no reply arrived.
+pub fn AmpResult.factor(r: AmpResult) -> f64 {
+    if r.request_bytes == 0u64 { return 0.0 }
+    r.response_bytes.to_f64() / r.request_bytes.to_f64()
+}
+
+/// Sends one datagram query from a connected UDP socket to `addr`, then collects every
+/// reply datagram until either `overall_ms` expires or `idle_ms` passes with no new datagram
+/// after the first reply. Counts UDP payload bytes only (not IP/UDP headers). Multi-datagram
+/// replies (NTP monlist pagination) are summed.
+pub fn amp_probe(
+    addr: std.sys.SocketAddr,
+    query: [u8],
+    overall_ms: u64,
+    idle_ms: u64,
+) -> AmpResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, AttackError } {
+    if overall_ms == 0u64 {
+        fail .BadArgument { arg: ARG_DURATION_MS }
+    }
+    let fd: std.os.Fd = std.sys.dial_udp(addr)?
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if nb_err is .Some(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { err => .Err(err) }
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+    let out: AmpResult = AmpResult {
+        request_bytes: 0u64,
+        response_bytes: 0u64,
+        datagrams: 0u64,
+        elapsed_ns: 0u64,
+    }
+    let timer: std.time.Timer = std.time.Timer.start()
+    // Register once; failure here must still close fd and poller before returning.
+    let reg: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    if reg is .Err(err) {
+        std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    let send_err: Option<std.sys.IoError> = try {
+        std.sys.Net.send(fd, query)?
+        out.request_bytes = query.len()
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if send_err is .Some(err) {
+        let _ = try std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())
+        std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let overall_ns: u64 = overall_ms * 1_000_000u64
+    let idle_ns: u64 = idle_ms * 1_000_000u64
+    let done: bool = false
+    while !done {
+        let now_ns: u64 = timer.elapsed_ns()
+        if now_ns >= overall_ns { break }
+        let remaining: u64 = overall_ns - now_ns
+        let window: u64 = if out.datagrams > 0u64 && idle_ns < remaining { idle_ns } else { remaining }
+        let ready: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(window))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if ready == 0u64 { break }
+        let reading: bool = true
+        let abort: bool = false
+        while reading {
+            rx.clear()
+            let recv_res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(fd, mut rx, 65535u64)?)
+            } catch {
+                err => .Err(err)
+            }
+            match recv_res {
+                .Ok(n) if n > 0u64 => {
+                    out.datagrams += 1u64
+                    out.response_bytes += n
+                    if timer.elapsed_ns() >= overall_ns { break }
+                }
+                .Ok(_) => {
+                    reading = false
+                }
+                .Err(err) => {
+                    if err.kind is std.sys.IoKind.WouldBlock {
+                        reading = false
+                    } else {
+                        // e.g. ECONNREFUSED from an ICMP port-unreachable: stop waiting.
+                        abort = true
+                        reading = false
+                    }
+                }
+            }
+        }
+        if abort { break }
+    }
+    out.elapsed_ns = timer.elapsed_ns()
+    let _ = try std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+    out
+}

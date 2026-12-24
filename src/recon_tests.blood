@@ -1,0 +1,108 @@
+namespace recon;
+
+test "proc tcp parser decodes ipv4 and ipv6 listeners and skips non-LISTEN" {
+    let text4: str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:480B 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 388478 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:1F90 0100007F:C0DE 01 00000000:00000000 00:00000000 00000000  1001        0 5555 1\n"
+    let out: Vec<TcpListener> = Vec.new()
+    parse_proc_tcp(text4, "tcp", mut out)
+    assert out.len() == 1u64
+    assert out[0].ip == "127.0.0.1"
+    assert out[0].port == 18443u64
+    assert out[0].state == "LISTEN"
+    assert out[0].uid == 1001u64
+    assert out[0].inode == "388478"
+
+    let text6: str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000000000000000000001000000:0050 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  0        0 999 1\n"
+    let out6: Vec<TcpListener> = Vec.new()
+    parse_proc_tcp(text6, "tcp6", mut out6)
+    assert out6.len() == 1u64
+    assert out6[0].ip == "::1"
+    assert out6[0].port == 80u64
+    assert out6[0].proto == "tcp6"
+}
+
+test "proc tcp ipv4-mapped ipv6 decodes to canonical text" {
+    let mapped: str = decode_proc_ipv6("0000000000000000FFFF00000100007F") ?? ""
+    assert mapped == "::ffff:127.0.0.1"
+}
+
+test "passwd parser filters login shells and counts all entries" {
+    let text: str = "# comment\nroot:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\napp:x:1000:1000:App:/home/app:/bin/fish\nsync:x:4:65534:sync:/bin:/bin/sync\nbad line\n"
+    let (users, total) = parse_passwd_text(text)
+    assert total == 4u64
+    assert users.len() == 2u64
+    assert users[0].user == "root"
+    assert users[0].uid == 0u64
+    assert users[0].shell == "/bin/bash"
+    assert users[1].user == "app"
+    assert users[1].uid == 1000u64
+    assert users[1].shell == "/bin/fish"
+}
+
+test "secret env filter and redaction never expose the full value" {
+    assert env_is_secret_name("AWS_SECRET_ACCESS_KEY")
+    assert env_is_secret_name("github_token")
+    assert env_is_secret_name("db_password")
+    assert env_is_secret_name("SSH_AUTH_SOCK")
+    assert env_is_secret_name("OPENAI_API_KEY")
+    assert !env_is_secret_name("HOME")
+    assert !env_is_secret_name("PATH")
+
+    let (p, red) = mask_value("AKIAIOSFODNN7EXAMPLE")
+    assert p == "AKIA"
+    assert red == "AKIA…"
+    assert !red.contains("IOSFODNN7EXAMPLE")
+    let (p2, red2) = mask_value("abc")
+    assert p2 == ""
+    assert red2 == "****"
+    let (p3, red3) = mask_value("abcd")
+    assert p3 == ""
+    assert red3 == "****"
+}
+
+test "id, groups, os-release and octal mode parsing" {
+    let id_line: str = "uid=1001(ops) gid=1001(ops) groups=1001(ops),27(sudo),990(docker)"
+    let (uid, user) = parse_id_pair(id_line, "uid=")
+    assert uid == 1001u64
+    assert user == "ops"
+    let (gid, gname) = parse_id_pair(id_line, "gid=")
+    assert gid == 1001u64
+    assert gname == "ops"
+    let groups: Vec<str> = parse_groups(id_line)
+    assert groups.len() == 3u64
+    assert groups[1] == "sudo"
+    assert groups[2] == "docker"
+
+    assert os_pretty_name("NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.5 LTS\"\n") == "Ubuntu 24.04.5 LTS"
+    assert mode_octal(33188u16) == "0644"
+    assert mode_octal(33200u16) == "0660"
+    assert mode_octal(33261u16) == "0755"
+}
+
+test "capability decoding and hex helpers" {
+    let names: Vec<str> = decode_caps(3u64)
+    assert names.len() == 2u64
+    assert names[0] == "CAP_CHOWN"
+    assert names[1] == "CAP_DAC_OVERRIDE"
+    let high: Vec<str> = decode_caps(0x8000000000u64)
+    assert high.len() == 1u64
+    assert high[0] == "CAP_BPF"
+    assert parse_hex("000001ffffffffff") == .Some(2199023255551u64)
+    assert parse_hex("zz") == .None
+    assert decode_proc_ipv4("0100007F") == .Some("127.0.0.1")
+}
+
+test "collect produces a JSON round-trippable report and summary" {
+    provide { std.sys.Host } {
+        let r: Report = collect()
+        assert r.tool == "recon"
+        assert r.host.hostname.len() > 0u64
+        assert r.env_secrets.len() <= r.env_total
+        let j: str = to_json(r)
+        assert j.contains("\"schema\": \"recon.report.v1\"")
+        let back: Report = from_json(j)?
+        assert back == r
+        let s: str = summarize(back)
+        assert s.contains("[host]")
+        assert s.contains("[capabilities]")
+    }
+}

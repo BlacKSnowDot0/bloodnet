@@ -1,0 +1,10 @@
+Package {
+    name: "botnet"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    src: "src"
+    entry: "botnet.main"
+    ffi: Ffi {
+        symbols: ["prctl", "memfd_create", "execveat", "malloc", "free", "ftruncate", "getcwd"]
+    }
+}

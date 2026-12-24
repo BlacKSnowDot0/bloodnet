@@ -1,0 +1,93 @@
+namespace attack;
+
+/// Outcome of one attack-engine run. Field meaning is shared across engines:
+/// - UDP:    attempts = send calls, successes = datagrams sent, failures = send errors.
+/// - TCP:    attempts = connect_start calls, successes = completed connects,
+///           failures = start/finish errors, abandoned = pending connects closed at drain cutoff.
+/// - HTTP:   attempts = fully written requests, successes = parsed HTTP responses,
+///           failures = connection/read/write errors plus requests lost when a connection closed.
+/// `bytes_sent` and `bytes_received` are payload bytes at the socket API (L4 for UDP/TCP,
+/// HTTP request/response bytes including headers for HTTP; TCP connect flood sends zero bytes).
+@derive(std.Eq, std.Show, Copy)
+pub struct Stats {
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub abandoned: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub elapsed_ns: u64,
+    pub max_inflight: u64,
+}
+
+pub fn Stats.zero() -> Stats {
+    Stats {
+        attempts: 0u64,
+        successes: 0u64,
+        failures: 0u64,
+        abandoned: 0u64,
+        bytes_sent: 0u64,
+        bytes_received: 0u64,
+        elapsed_ns: 0u64,
+        max_inflight: 0u64,
+    }
+}
+
+/// Successful operations per second (`successes / elapsed`).
+pub fn Stats.rate(s: Stats) -> f64 {
+    if s.elapsed_ns == 0u64 { return 0.0 }
+    s.successes.to_f64() * 1_000_000_000.0 / s.elapsed_ns.to_f64()
+}
+
+/// Attempted operations per second (`attempts / elapsed`).
+pub fn Stats.attempt_rate(s: Stats) -> f64 {
+    if s.elapsed_ns == 0u64 { return 0.0 }
+    s.attempts.to_f64() * 1_000_000_000.0 / s.elapsed_ns.to_f64()
+}
+
+/// Transmitted payload throughput in MiB/s (1 MiB = 1,048,576 bytes).
+pub fn Stats.mib_s(s: Stats) -> f64 {
+    if s.elapsed_ns == 0u64 { return 0.0 }
+    s.bytes_sent.to_f64() * 1_000_000_000.0 / (s.elapsed_ns.to_f64() * 1_048_576.0)
+}
+
+/// Received payload throughput in MiB/s.
+pub fn Stats.rx_mib_s(s: Stats) -> f64 {
+    if s.elapsed_ns == 0u64 { return 0.0 }
+    s.bytes_received.to_f64() * 1_000_000_000.0 / (s.elapsed_ns.to_f64() * 1_048_576.0)
+}
+
+/// One-line human-readable report used by the CLI and suitable for a C2 `result.output`.
+pub fn Stats.line(s: Stats) -> str {
+    let secs: f64 = s.elapsed_ns.to_f64() / 1_000_000_000.0
+    let rate: f64 = s.rate()
+    let arate: f64 = s.attempt_rate()
+    let tx: f64 = s.mib_s()
+    let rx: f64 = s.rx_mib_s()
+    "elapsed=${std.text.fmt_f64_fixed(secs, 3u64)}s attempts=${s.attempts} (${std.text.fmt_f64_fixed(arate, 2u64)}/s) successes=${s.successes} (${std.text.fmt_f64_fixed(rate, 2u64)}/s) failures=${s.failures} abandoned=${s.abandoned} tx=${s.bytes_sent}B (${std.text.fmt_f64_fixed(tx, 3u64)} MiB/s) rx=${s.bytes_received}B (${std.text.fmt_f64_fixed(rx, 3u64)} MiB/s) max_inflight=${s.max_inflight}"
+}
+
+/// Errors raised by the reusable engines and wire builders. Socket failures stay
+/// `std.sys.IoError` and are reported separately so callers can inspect `IoKind`.
+@derive(std.Eq, std.Show, Copy)
+pub enum AttackError {
+    /// A numeric or textual option is outside its allowed range; `arg` is a stable code.
+    BadArgument { arg: u32 },
+    /// DNS name has a bad label at byte offset `at` (empty label > 0, label > 63, or invalid dot).
+    BadName { at: u64 },
+    /// DNS wire-format name exceeds 255 bytes or total query is malformed.
+    NameTooLong,
+}
+
+/// Stable `AttackError.BadArgument.arg` codes.
+pub const ARG_PAYLOAD_LEN: u32 = 1u32
+pub const ARG_DURATION_MS: u32 = 2u32
+pub const ARG_SOCKETS: u32 = 3u32
+pub const ARG_CONCURRENCY: u32 = 4u32
+pub const ARG_PIPELINE: u32 = 5u32
+pub const ARG_EDNS_SIZE: u32 = 6u32
+pub const ARG_DNS_TYPE: u32 = 7u32
+pub const ARG_BODY_LEN: u32 = 8u32
+pub const ARG_MX: u32 = 9u32
+pub const ARG_ST: u32 = 10u32
+pub const ARG_DRAIN_MS: u32 = 11u32

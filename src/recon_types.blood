@@ -1,0 +1,194 @@
+namespace recon;
+
+/// Namespace package `recon`: post-exploitation host triage collectors.
+pub const TOOL_NAME: str = "recon"
+pub const TOOL_VERSION: str = "0.1.0"
+pub const REPORT_SCHEMA: str = "recon.report.v1"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Timing {
+    pub name: str,
+    pub ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CmdResult {
+    pub ok: bool,
+    pub status: str,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HostInfo {
+    pub hostname: str,
+    pub os_name: str,
+    pub kernel: str,
+    pub arch: str,
+    pub uname: str,
+    pub proc_version: str,
+    pub uptime_seconds: f64,
+    pub uptime_raw: str,
+    pub os_release_pretty: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct IdentityInfo {
+    pub id_output: str,
+    pub user: str,
+    pub uid: u64,
+    pub gid: u64,
+    pub groups: Vec<str>,
+    pub euid: u64,
+    pub egid: u64,
+    pub is_root: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PasswdUser {
+    pub user: str,
+    pub uid: u64,
+    pub gid: u64,
+    pub home: str,
+    pub shell: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TcpListener {
+    pub proto: str,
+    pub ip: str,
+    pub port: u64,
+    pub state: str,
+    pub state_hex: str,
+    pub uid: u64,
+    pub inode: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NetInfo {
+    pub interfaces: Vec<str>,
+    pub interfaces_source: str,
+    pub routes: Vec<str>,
+    pub routes_source: str,
+    pub neighbors: Vec<str>,
+    pub neighbors_source: str,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EnvSecret {
+    pub name: str,
+    pub value_len: u64,
+    pub prefix4: str,
+    pub redacted: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SshKeyFile {
+    pub name: str,
+    pub size: u64,
+    pub mode: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MetadataProbe {
+    pub name: str,
+    pub host: str,
+    pub port: u64,
+    pub path: str,
+    pub resolved: str,
+    pub reachable: bool,
+    pub status: str,
+    pub detail: str,
+    pub elapsed_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DockerSocket {
+    pub path: str,
+    pub present: bool,
+    pub mode: str,
+    pub writable: bool,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PackageInfo {
+    pub manager: str,
+    pub count: u64,
+    pub ok: bool,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CronInfo {
+    pub crontab_ok: bool,
+    pub crontab_status: str,
+    pub crontab_output: str,
+    pub etc_crontab_present: bool,
+    pub etc_crontab: str,
+    pub cron_d: Vec<str>,
+    pub spool_files: Vec<str>,
+    pub other_dirs: Vec<str>,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HistoryFile {
+    pub path: str,
+    pub present: bool,
+    pub size: u64,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WritableChecks {
+    pub shadow_readable: bool,
+    pub shadow_detail: str,
+    pub etc_shadow_mode: str,
+    pub passwd_writable: bool,
+    pub passwd_detail: str,
+    pub passwd_mode: str,
+    pub sudoers_readable: bool,
+    pub docker_sock_writable: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CapInfo {
+    pub cap_eff_raw: str,
+    pub cap_eff_bits: u64,
+    pub cap_eff_decoded: Vec<str>,
+    pub cap_prm_raw: str,
+    pub cap_bnd_raw: str,
+    pub no_new_privs: str,
+    pub seccomp: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Report {
+    pub schema: str,
+    pub tool: str,
+    pub tool_version: str,
+    pub collected_at_utc: str,
+    pub host: HostInfo,
+    pub identity: IdentityInfo,
+    pub login_users: Vec<PasswdUser>,
+    pub passwd_entry_count: u64,
+    pub sudo: CmdResult,
+    pub tcp_listeners: Vec<TcpListener>,
+    pub tcp_socket_detail: str,
+    pub network: NetInfo,
+    pub env_total: u64,
+    pub env_secrets: Vec<EnvSecret>,
+    pub ssh_keys: Vec<SshKeyFile>,
+    pub ssh_detail: str,
+    pub metadata_probes: Vec<MetadataProbe>,
+    pub docker: DockerSocket,
+    pub packages: PackageInfo,
+    pub cron: CronInfo,
+    pub history: Vec<HistoryFile>,
+    pub writable: WritableChecks,
+    pub caps: CapInfo,
+    pub errors: Vec<str>,
+    pub timings: Vec<Timing>,
+}

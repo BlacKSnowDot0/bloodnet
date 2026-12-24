@@ -1,0 +1,423 @@
+namespace secure;
+
+priv fn make_key(seed: u8) -> [u8; 32] {
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { k[i] = seed + i.to_u8() }
+    k
+}
+
+priv fn make_salt(seed: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { s[i] = seed.wrapping_mul(7u8).wrapping_add(i.to_u8()) }
+    s
+}
+
+priv fn ok_str(r: Result<str, CryptoError>) -> str {
+    match r {
+        .Ok(s) => s.clone(),
+        .Err(e) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn repeat_line(chunk: str, n: u64) -> str {
+    let out = ""
+    while out.len() < n { out.push(chunk) }
+    out[0..n].clone()
+}
+
+priv fn join(a: str, b: str) -> str {
+    let out = a.clone()
+    out.push(b)
+    out
+}
+
+test "derive_keys is deterministic, domain-separated, and salt/psk dependent" {
+    let psk = make_key(1u8)
+    let salt = make_salt(2u8)
+    let (c2s, s2c) = derive_keys(psk, salt)
+    let (c2s_again, s2c_again) = derive_keys(psk, salt)
+    assert c2s == c2s_again
+    assert s2c == s2c_again
+    assert c2s != s2c
+
+    let other_salt = make_salt(3u8)
+    let (c2s_s, s2c_s) = derive_keys(psk, other_salt)
+    assert c2s_s != c2s
+    assert s2c_s != s2c
+
+    let other_psk = make_key(9u8)
+    let (c2s_p, s2c_p) = derive_keys(other_psk, salt)
+    assert c2s_p != c2s
+    assert s2c_p != s2c
+
+    // Empty salt is still deterministic and differs from a non-empty salt.
+    let (c2s_e, _) = derive_keys(psk, b"")
+    assert c2s_e != c2s
+}
+
+test "roundtrip through two channels with opposite directional keys" {
+    let psk = make_key(0x10u8)
+    let salt = make_salt(0x20u8)
+    let (c2s, s2c) = derive_keys(psk, salt)
+    let server = SecureChannel.server(c2s, s2c)
+    let bot = SecureChannel.client(c2s, s2c)
+
+    let hello = "{\"kind\":\"hello\",\"id\":\"web-01\",\"host\":\"box\",\"os\":\"linux\",\"arch\":\"x86_64\",\"pid\":4242}"
+    let f_hello = ok_str(bot.encrypt_frame(hello))
+    assert f_hello.starts_with("S1|0|")
+    assert !f_hello.contains("\n")
+    assert bot.send_counter() == 1u64
+    assert server.recv_counter() == 0u64
+    let d_hello = ok_str(server.decrypt_frame(f_hello))
+    assert d_hello == hello
+    assert server.recv_counter() == 1u64
+
+    let task = "{\"kind\":\"task\",\"id\":7,\"op\":\"exec\",\"arg\":\"uname -a\",\"data\":\"\"}"
+    let f_task = ok_str(server.encrypt_frame(task))
+    assert f_task.starts_with("S1|0|")
+    assert server.send_counter() == 1u64
+    let d_task = ok_str(bot.decrypt_frame(f_task))
+    assert d_task == task
+    assert bot.recv_counter() == 1u64
+
+    // Second frame in each direction carries counter 1.
+    let task2 = "{\"kind\":\"task\",\"id\":8,\"op\":\"ping\",\"arg\":\"\",\"data\":\"\"}"
+    let f_task2 = ok_str(server.encrypt_frame(task2))
+    assert f_task2.starts_with("S1|1|")
+    assert ok_str(bot.decrypt_frame(f_task2)) == task2
+    let f_hello2 = ok_str(bot.encrypt_frame("{\"kind\":\"bye\"}"))
+    assert f_hello2.starts_with("S1|1|")
+    assert ok_str(server.decrypt_frame(f_hello2)) == "{\"kind\":\"bye\"}"
+    assert bot.send_counter() == 2u64
+    assert bot.recv_counter() == 2u64
+    assert server.send_counter() == 2u64
+    assert server.recv_counter() == 2u64
+}
+
+test "a frame from one direction does not open in the reverse direction" {
+    let (c2s, s2c) = derive_keys(make_key(5u8), make_salt(6u8))
+    let server = SecureChannel.server(c2s, s2c)
+    let bot = SecureChannel.client(c2s, s2c)
+    let f = ok_str(bot.encrypt_frame("{\"kind\":\"ping\"}"))
+    // The bot holds s2c as its receive key; its own c2s frame must fail authentication.
+    assert bot.decrypt_frame(f) == Result<str, CryptoError>.Err(CryptoError.BadTag)
+    // Wrong PSK on the server side also fails, and does not advance the counter.
+    let (bad_c2s, bad_s2c) = derive_keys(make_key(0x77u8), make_salt(6u8))
+    let wrong_server = SecureChannel.server(bad_c2s, bad_s2c)
+    assert wrong_server.decrypt_frame(f) == Result<str, CryptoError>.Err(CryptoError.BadTag)
+    assert wrong_server.recv_counter() == 0u64
+    // The genuine server still opens it.
+    assert ok_str(server.decrypt_frame(f)) == "{\"kind\":\"ping\"}"
+}
+
+test "tampered ciphertext, tag, nonce and counter are rejected without desync" {
+    let (c2s, s2c) = derive_keys(make_key(0x31u8), make_salt(0x32u8))
+    let server = SecureChannel.server(c2s, s2c)
+    let bot = SecureChannel.client(c2s, s2c)
+    let line = "{\"kind\":\"task\",\"id\":1,\"op\":\"exec\",\"arg\":\"id\",\"data\":\"\"}"
+    let f0 = ok_str(bot.encrypt_frame(line))
+
+    // Flip one hex digit of the ciphertext body (middle of the hex payload).
+    let hex_start: u64 = 5u64
+    let mid: u64 = hex_start + 40u64
+    let orig: u8 = f0.byte(mid)
+    // Prefix up to mid + flipped char + rest after mid+1.
+    let t1 = f0[0..mid].clone()
+    let tail = f0[mid + 1u64..f0.len()].clone()
+    let flipped_str = if orig == 'a' { "b" } else { "a" }
+    t1.push(flipped_str)
+    t1.push(tail)
+    assert server.decrypt_frame(t1) == Result<str, CryptoError>.Err(CryptoError.BadTag)
+    assert server.recv_counter() == 0u64
+
+    // Flip a hex digit in the last byte (the Poly1305 tag).
+    let last: u64 = f0.len() - 1u64
+    let tag_orig: u8 = f0.byte(last)
+    let tag_flip = if tag_orig == '0' { "1" } else { "0" }
+    let t2 = f0[0..last].clone()
+    t2.push(tag_flip)
+    assert server.decrypt_frame(t2) == Result<str, CryptoError>.Err(CryptoError.BadTag)
+    assert server.recv_counter() == 0u64
+
+    // Flip a hex digit inside the 12-byte nonce (after "S1|0|").
+    let npos: u64 = 5u64 + 2u64
+    let n_orig: u8 = f0.byte(npos)
+    let n_flip = if n_orig == '0' { "1" } else { "0" }
+    let t3 = f0[0..npos].clone()
+    t3.push(n_flip)
+    t3.push(f0[npos + 1u64..f0.len()])
+    assert server.decrypt_frame(t3) == Result<str, CryptoError>.Err(CryptoError.NonceMismatch)
+    assert server.recv_counter() == 0u64
+
+    // Change the frame counter to 1 (while expecting 0): out of order, no state change.
+    let t4 = "S1|1|"
+    t4.push(f0[5u64..f0.len()])
+    assert server.decrypt_frame(t4) == Result<str, CryptoError>.Err(CryptoError.OutOfOrder)
+    assert server.recv_counter() == 0u64
+
+    // None of the failures moved the counter: the genuine frame still decrypts.
+    assert ok_str(server.decrypt_frame(f0)) == line
+    assert server.recv_counter() == 1u64
+    // And replaying that same frame now is detected as a replay.
+    assert server.decrypt_frame(f0) == Result<str, CryptoError>.Err(CryptoError.Replay)
+    assert server.recv_counter() == 1u64
+}
+
+test "replayed counter rejected; out-of-order rejected and recoverable" {
+    let (c2s, s2c) = derive_keys(make_key(0x41u8), make_salt(0x42u8))
+    let server = SecureChannel.server(c2s, s2c)
+    let bot = SecureChannel.client(c2s, s2c)
+    let l0 = "{\"kind\":\"task\",\"id\":0,\"op\":\"ping\",\"arg\":\"\",\"data\":\"\"}"
+    let l1 = "{\"kind\":\"task\",\"id\":1,\"op\":\"ping\",\"arg\":\"\",\"data\":\"\"}"
+    let l2 = "{\"kind\":\"task\",\"id\":2,\"op\":\"ping\",\"arg\":\"\",\"data\":\"\"}"
+    let f0 = ok_str(bot.encrypt_frame(l0))
+    let f1 = ok_str(bot.encrypt_frame(l1))
+    let f2 = ok_str(bot.encrypt_frame(l2))
+    assert f0.starts_with("S1|0|")
+    assert f1.starts_with("S1|1|")
+    assert f2.starts_with("S1|2|")
+
+    // Deliver f1 before f0: out of order, counter stays at 0.
+    assert server.decrypt_frame(f1) == Result<str, CryptoError>.Err(CryptoError.OutOfOrder)
+    assert server.recv_counter() == 0u64
+    // Deliver f2 while still at 0: also out of order.
+    assert server.decrypt_frame(f2) == Result<str, CryptoError>.Err(CryptoError.OutOfOrder)
+    assert server.recv_counter() == 0u64
+    // In-order delivery resumes and advances normally.
+    assert ok_str(server.decrypt_frame(f0)) == l0
+    assert server.recv_counter() == 1u64
+    assert ok_str(server.decrypt_frame(f1)) == l1
+    assert server.recv_counter() == 2u64
+    assert ok_str(server.decrypt_frame(f2)) == l2
+    assert server.recv_counter() == 3u64
+
+    // Replaying any already-accepted frame is rejected as replay.
+    assert server.decrypt_frame(f0) == Result<str, CryptoError>.Err(CryptoError.Replay)
+    assert server.decrypt_frame(f1) == Result<str, CryptoError>.Err(CryptoError.Replay)
+    assert server.decrypt_frame(f2) == Result<str, CryptoError>.Err(CryptoError.Replay)
+    assert server.recv_counter() == 3u64
+
+    // A forged next-counter frame cannot advance the receiver; a genuine frame still works.
+    let l3 = "{\"kind\":\"task\",\"id\":3,\"op\":\"quux\",\"arg\":\"\",\"data\":\"\"}"
+    let f3 = ok_str(bot.encrypt_frame(l3))
+    let forged = "S1|4|"
+    forged.push(f3[5u64..f3.len()])
+    assert server.decrypt_frame(forged) == Result<str, CryptoError>.Err(CryptoError.OutOfOrder)
+    assert server.recv_counter() == 3u64
+    assert ok_str(server.decrypt_frame(f3)) == l3
+    assert server.recv_counter() == 4u64
+}
+
+test "large 64 KiB frame roundtrips and has exact framing overhead" {
+    let (c2s, s2c) = derive_keys(make_key(0x51u8), make_salt(0x52u8))
+    let server = SecureChannel.server(c2s, s2c)
+    let bot = SecureChannel.client(c2s, s2c)
+    let line = repeat_line("0123456789abcdef", 65536u64)
+    assert line.len() == 65536u64
+    let f = bot.encrypt_frame(line)
+    assert f is .Ok
+    let frame = ok_str(f)
+    // "S1|0|" = 5 chars, hex(12 + 65536 + 16 = 65564 bytes) = 131128 chars.
+    assert frame.len() == 5u64 + 131128u64
+    assert !frame.contains("\n")
+    let back = ok_str(server.decrypt_frame(frame))
+    assert back.len() == 65536u64
+    assert back == line
+    assert bot.send_counter() == 1u64
+    assert server.recv_counter() == 1u64
+
+    // A 64 KiB JSON-like line with escapes and quotes also survives.
+    let json = repeat_line("{\"k\":\"v\\n\\\"x\\\"\",\"a\":[1,2,3]},", 65536u64)
+    let f2 = ok_str(bot.encrypt_frame(json))
+    assert ok_str(server.decrypt_frame(f2)) == json
+    // Counters at 1 -> 2.
+    assert bot.send_counter() == 2u64
+    assert server.recv_counter() == 2u64
+}
+
+test "malformed frames and limits return explicit errors without advancing state" {
+    let (c2s, s2c) = derive_keys(make_key(0x61u8), make_salt(0x62u8))
+    let server = SecureChannel.server(c2s, s2c)
+    let bot = SecureChannel.client(c2s, s2c)
+    let f0 = ok_str(bot.encrypt_frame("{\"kind\":\"ping\"}"))
+
+    assert server.decrypt_frame("") == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    assert server.decrypt_frame("S1") == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    assert server.decrypt_frame("S1|") == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    assert server.decrypt_frame("S1|0") == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    assert server.decrypt_frame("S1|0|") == Result<str, CryptoError>.Err(CryptoError.Truncated)
+    assert server.decrypt_frame("S1|0|00") == Result<str, CryptoError>.Err(CryptoError.Truncated)
+    let payload_hex = f0[5u64..f0.len()].clone()
+    assert server.decrypt_frame(join("S2|0|", payload_hex)) == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    assert server.decrypt_frame(join("S1|00|", payload_hex)) == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    assert server.decrypt_frame(join("S1|+0|", payload_hex)) == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    assert server.decrypt_frame(join("S1|18446744073709551616|", payload_hex)) == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    assert server.decrypt_frame(join("S1|0|zz", payload_hex)) == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    assert server.decrypt_frame(join(f0, "\n")) == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    // Odd hex length.
+    assert server.decrypt_frame(f0[0..f0.len() - 1u64].clone()) == Result<str, CryptoError>.Err(CryptoError.BadFormat)
+    // 27 bytes of payload (one byte short of nonce+tag): 54 hex chars.
+    let short = join("S1|0|", repeat_line("0", 54u64))
+    assert server.decrypt_frame(short) == Result<str, CryptoError>.Err(CryptoError.Truncated)
+    assert server.recv_counter() == 0u64
+
+    // Token for counter 0 still works after all malformed attempts.
+    assert ok_str(server.decrypt_frame(f0)) == "{\"kind\":\"ping\"}"
+}
+
+test "encrypt limit and decrypt limit report TooLarge" {
+    let (c2s, s2c) = derive_keys(make_key(0x71u8), make_salt(0x72u8))
+    let small_send = SecureChannel.init_with_limit(c2s, s2c, 16u64)
+    let r_ok = small_send.encrypt_frame("0123456789abcdef")
+    assert r_ok is .Ok
+    let r_big = small_send.encrypt_frame("0123456789abcdefg")
+    assert r_big == Result<str, CryptoError>.Err(CryptoError.TooLarge)
+    assert small_send.send_counter() == 1u64
+
+    let bot = SecureChannel.client(c2s, s2c)
+    let server_small = SecureChannel.init_with_limit(s2c, c2s, 4u64)
+    let f_small = ok_str(bot.encrypt_frame("abcd"))
+    // Payload is 12 + 4 + 16 = 32 bytes; limit 4 + 28 = 32, so it fits exactly.
+    assert ok_str(server_small.decrypt_frame(f_small)) == "abcd"
+    let f_big = ok_str(bot.encrypt_frame("abcde"))
+    let server_small2 = SecureChannel.init_with_limit(s2c, c2s, 4u64)
+    // Payload 33 > 32: rejected as TooLarge before any counter comparison.
+    assert server_small2.decrypt_frame(f_big) == Result<str, CryptoError>.Err(CryptoError.TooLarge)
+    assert server_small2.recv_counter() == 0u64
+}
+
+test "empty line roundtrips; exhaust guard stops at reserved counter" {
+    let (c2s, s2c) = derive_keys(make_key(0x81u8), make_salt(0x82u8))
+    let bot = SecureChannel.client(c2s, s2c)
+    let server = SecureChannel.server(c2s, s2c)
+    let f = ok_str(bot.encrypt_frame(""))
+    assert ok_str(server.decrypt_frame(f)) == ""
+    assert bot.send_counter() == 1u64
+    assert server.recv_counter() == 1u64
+
+    // Counter u64.MAX is reserved, so encryption stops before overflow.
+    let maxed = SecureChannel {
+        send_key: c2s,
+        recv_key: s2c,
+        send_counter: std.u64.MAX,
+        recv_counter: 0u64,
+        max_plaintext: MAX_PLAINTEXT_LEN,
+    }
+    assert maxed.encrypt_frame("x") == Result<str, CryptoError>.Err(CryptoError.CounterExhausted)
+    assert maxed.send_counter() == std.u64.MAX
+
+    // Wipe zeroes keys and counters.
+    bot.wipe()
+    assert bot.send_counter() == 0u64
+    assert bot.recv_counter() == 0u64
+}
+
+test "reference vectors: BLAKE3 derive_key keys and ChaCha20-Poly1305 frames match Python" {
+    // psk = 0x01..0x20, salt = 0x0e..0x2d. Expected keys/frames computed independently with
+    // Python blake3 1.0.12 (derive_key_context) and cryptography 50.0.2 ChaCha20Poly1305
+    // (nonce = 00000000||be64(n), aad = be64(n), frame = S1|n|hex(nonce||ct||tag)).
+    let psk = make_key(1u8)
+    let salt = make_salt(2u8)
+    let (c2s, s2c) = derive_keys(psk, salt)
+    assert std.enc.hex_str(c2s) == "21d5d84ebdc14ebc97a5c7bf2af6d2a8aa7105e1508bbab95f5ced15663c08ca"
+    assert std.enc.hex_str(s2c) == "3524c333d723556fada036a1b2de48b4fa628a5037159a4e82f2586aceef34ca"
+
+    let bot = SecureChannel.client(c2s, s2c)
+    let server = SecureChannel.server(c2s, s2c)
+    let line0 = "{\"kind\":\"ping\"}"
+    let f0 = ok_str(bot.encrypt_frame(line0))
+    assert f0 == "S1|0|0000000000000000000000001f54bf84eb4e4d5866836e305448b460e8e9bceac6eb506a39c9e61929d1e7"
+    assert ok_str(server.decrypt_frame(f0)) == line0
+
+    let line1 = "{\"kind\":\"task\",\"id\":7,\"op\":\"exec\",\"arg\":\"uname -a\",\"data\":\"\"}"
+    let f1 = ok_str(bot.encrypt_frame(line1))
+    assert f1 == "S1|1|000000000000000000000001faf9666a4e3ac2d5727d4b0cb09e1a0062f82654ea4cd846215c0dd11ab558406d40a236f2fe64aa0399e65de07ed0701afa79d875c5e1f9a820aa025b1d5d43fec7f5b31cecfc71f49f2b6ae3"
+    assert ok_str(server.decrypt_frame(f1)) == line1
+
+    let sline = "{\"kind\":\"task\",\"id\":1,\"op\":\"ping\",\"arg\":\"\",\"data\":\"\"}"
+    let s0 = ok_str(server.encrypt_frame(sline))
+    assert s0 == "S1|0|000000000000000000000000cc2fdd48b02531c2f709854ef92aba9989dfb170d2bb629729ba48ad0f824524863a3c62398eacb607335b9024969503cdf8945cc69d5db3ac37de9d99e527735098278fd4"
+    assert ok_str(bot.decrypt_frame(s0)) == sline
+}
+
+test "handshake helpers round-trip and build matching opposite channels" {
+    let psk = make_key(0xA0u8)
+    let c_nonce = make_key(0xB1u8)
+    let s_nonce = make_key(0xC2u8)
+    let hello = encode_hello(c_nonce)
+    let accept = encode_accept(s_nonce)
+    assert hello.len() == HANDSHAKE_LINE_LEN
+    assert accept.len() == HANDSHAKE_LINE_LEN
+    assert hello.starts_with("H1|")
+    assert accept.starts_with("H2|")
+    assert !hello.contains("\n") && !accept.contains("\n")
+    assert parse_hello(hello) == Result<[u8; 32], CryptoError>.Ok(c_nonce)
+    assert parse_accept(accept) == Result<[u8; 32], CryptoError>.Ok(s_nonce)
+    assert parse_hello(accept) == Result<[u8; 32], CryptoError>.Err(CryptoError.BadFormat)
+    assert parse_accept(hello) == Result<[u8; 32], CryptoError>.Err(CryptoError.BadFormat)
+    assert parse_hello("H1|00") == Result<[u8; 32], CryptoError>.Err(CryptoError.BadFormat)
+    assert parse_hello(join(hello, "\n")) == Result<[u8; 32], CryptoError>.Err(CryptoError.BadFormat)
+    let bad_hex = hello[0..66u64].clone()
+    bad_hex.push("z")
+    assert parse_hello(bad_hex) == Result<[u8; 32], CryptoError>.Err(CryptoError.BadFormat)
+
+    let bot = client_channel(psk, c_nonce, s_nonce)
+    let server = server_channel(psk, c_nonce, s_nonce)
+    let f_hello = ok_str(bot.encrypt_frame("{\"kind\":\"hello\",\"id\":\"b1\"}"))
+    assert ok_str(server.decrypt_frame(f_hello)) == "{\"kind\":\"hello\",\"id\":\"b1\"}"
+    let f_task = ok_str(server.encrypt_frame("{\"kind\":\"task\",\"id\":1}"))
+    assert ok_str(bot.decrypt_frame(f_task)) == "{\"kind\":\"task\",\"id\":1}"
+
+    // client_channel equals derive_keys(psk, session_salt(c, s)) with explicit direction roles.
+    let salt = session_salt(c_nonce, s_nonce)
+    let (c2s, s2c) = derive_keys(psk, salt)
+    let bot_direct = SecureChannel.init(c2s, s2c)
+    let bot_fresh = client_channel(psk, c_nonce, s_nonce)
+    let d0 = ok_str(bot_direct.encrypt_frame("same input"))
+    let h0 = ok_str(bot_fresh.encrypt_frame("same input"))
+    assert d0 == h0
+    // Same plaintext at the next counter produces a different frame.
+    let d1 = ok_str(bot_direct.encrypt_frame("same input"))
+    assert d1 != d0
+    assert d1.starts_with("S1|1|")
+
+    // A fresh client nonce changes the derived keys: the same line encrypts to a different frame.
+    let bot_other = client_channel(psk, make_key(0xB2u8), s_nonce)
+    let bot_base = client_channel(psk, c_nonce, s_nonce)
+    let a = ok_str(bot_other.encrypt_frame("x"))
+    let b = ok_str(bot_base.encrypt_frame("x"))
+    assert a != b
+}
+
+test "random_nonce draws 32 bytes from std.sys.Random" {
+    provide { std.sys.Random.Fixed } {
+        let n = random_nonce()?
+        let want = std.rand.stream_bytes(0u64, 32u64)
+        let wv: [u8] = want.view_of()
+        assert n.len() == 32u64
+        for i in 0..32u64 { assert n[i] == wv[i] }
+    }
+}
+
+test "long alternating exchange keeps per-direction counters independent" {
+    let (c2s, s2c) = derive_keys(make_key(0x91u8), make_salt(0x92u8))
+    let bot = SecureChannel.client(c2s, s2c)
+    let server = SecureChannel.server(c2s, s2c)
+    let i: u64 = 0u64
+    while i < 50u64 {
+        let c_line = "{\"kind\":\"result\",\"id\":$i,\"ok\":true,\"output\":\"line $i\",\"data\":\"\"}"
+        let fc = ok_str(bot.encrypt_frame(c_line))
+        assert ok_str(server.decrypt_frame(fc)) == c_line
+        let s_line = "{\"kind\":\"task\",\"id\":$i,\"op\":\"ping\",\"arg\":\"\",\"data\":\"\"}"
+        let fs = ok_str(server.encrypt_frame(s_line))
+        assert ok_str(bot.decrypt_frame(fs)) == s_line
+        i += 1u64
+    }
+    assert bot.send_counter() == 50u64
+    assert server.recv_counter() == 50u64
+    assert server.send_counter() == 50u64
+    assert bot.recv_counter() == 50u64
+}

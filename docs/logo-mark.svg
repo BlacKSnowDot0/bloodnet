@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="320" viewBox="0 0 300 320" role="img" aria-label="bloodnet mark">
+  <g transform="translate(0,24)">
+  <defs>
+    <radialGradient id="mdrop" cx="0.36" cy="0.32" r="0.82">
+      <stop offset="0" stop-color="#ff8a8c"/>
+      <stop offset="0.16" stop-color="#ff4a54"/>
+      <stop offset="0.48" stop-color="#dd1a27"/>
+      <stop offset="0.82" stop-color="#9c0c16"/>
+      <stop offset="1" stop-color="#64070e"/>
+    </radialGradient>
+    <filter id="mglow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="20"/>
+    </filter>
+  </defs>
+  <g>
+    <path d="M150 24 C174 84 234 136 234 188 C234 236 196 272 150 272 C104 272 66 236 66 188 C66 136 126 84 150 24 Z" fill="#d51420" opacity="0.42" filter="url(#mglow)"/>
+    <path d="M150 24 C174 84 234 136 234 188 C234 236 196 272 150 272 C104 272 66 236 66 188 C66 136 126 84 150 24 Z" fill="url(#mdrop)"/>
+    <ellipse cx="112" cy="152" rx="16" ry="34" fill="#ffffff" opacity="0.82" transform="rotate(24 112 152)"/>
+    <circle cx="92" cy="200" r="6" fill="#ffffff" opacity="0.45"/>
+    <circle cx="128" cy="192" r="23" fill="#f5f2ea" stroke="#560810" stroke-width="2.5"/>
+    <circle cx="180" cy="192" r="23" fill="#f5f2ea" stroke="#560810" stroke-width="2.5"/>
+    <circle cx="134" cy="196" r="10.5" fill="#120a0c"/>
+    <circle cx="186" cy="196" r="10.5" fill="#120a0c"/>
+    <circle cx="130.5" cy="192" r="3.6" fill="#ffffff"/>
+    <circle cx="182.5" cy="192" r="3.6" fill="#ffffff"/>
+  </g>
+  </g>
+</svg>

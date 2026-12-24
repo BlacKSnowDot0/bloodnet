@@ -1,0 +1,16 @@
+# build outputs
+/bloodnet
+/.blood/
+
+# generated demo state (sandbox HOMEs, keys, logs, downloaded files)
+/lab/
+/lab-*/
+/demo-output.txt
+
+# optional local Redis 6.x binary for the live RCE demo
+/tools/redis-server-6.2.20
+
+# film render outputs (docs/demo.mp4 and docs/demo.gif are committed)
+/docs/film/stills/
+/docs/film/video_only.mp4
+/docs/film/audio.wav
